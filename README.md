@@ -1,4 +1,30 @@
-# m1ddc
+# m1ddc & m1ddc GUI
+
+`m1ddc-gui.app` is an ultra-lightweight pure-C macOS menu bar & shortcut GUI wrapper around `m1ddc` (`sources/m1ddc_gui.c`), modeled on the brightness engine of [SmartTaskbarPlusPlus](https://github.com/anmolbyte/SmartTaskbarPlusPlus).
+
+### Wrapper Highlights
+- **Minimal resource usage**: Pure C11 + `libm1ddc.a` + Cocoa runtime (`objc_msgSend`) + Carbon `RegisterEventHotKey` with zero polling timers (`0.0%` idle CPU, zero background window GPU allocation).
+- **Per-monitor global shortcuts**: Map one or multiple keyboard shortcuts per display (or `All Displays`), covering Brightness, Contrast, Speaker Volume, Mute, Power Mode, and Input Source (`--silent` starts menu-bar-only).
+- **Tandem unplug persistence**: Displays are matched by canonical hardware ID (`vendor:model:serial`, with CoreGraphics UUID & EDID upgrades), keeping nicknames and shortcuts intact when tandem displays are unplugged or reconnected across ports.
+- **Coalesced brightness engine**: Optimistic target coalescing, single background worker thread, 30 ms per-bus pacing, 2-second hardware read cache for contrast/volume, VCP max scaling, stale handle reacquisition, and built-in/Apple DisplayServices support.
+- **Single-file wrapper**: All wrapper logic, GUI, JSON persistence, hotkey registration, and unit tests live in [`sources/m1ddc_gui.c`](sources/m1ddc_gui.c).
+
+### Building, Testing & Launching `m1ddc-gui.app`
+
+```shell
+# Build m1ddc CLI, libm1ddc.a, and m1ddc-gui.app
+make
+
+# Run ASan + UBSan unit & concurrency tests
+make test
+
+# Launch the GUI app
+open m1ddc-gui.app
+```
+
+---
+
+# m1ddc (Original CLI)
 
 This little tool controls external displays using DDC/CI on Apple Silicon Macs, including displays connected through USB-C/DisplayPort Alt Mode and supported built-in HDMI ports. Useful to embed in various scripts.
 

@@ -91,15 +91,68 @@ $(LIB).h: $(LIB_DIR) $(LIB_HDRS)
 
 	@printf "Created header \"$(LIB_DIR)/$@\"\n"
 
+# GUI App Bundle
+APP_NAME =		m1ddc-gui
+APP_BUNDLE =	$(APP_NAME).app
+APP_BIN =		$(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)
+APP_PLIST =		$(APP_BUNDLE)/Contents/Info.plist
+TEST_BIN =		test_m1ddc_gui
+GUI_CFLAGS =	-std=c11 -O2 -Wall -Wextra -Werror -I $(LIB_DIR)
+APP_CFLAGS =	$(GUI_CFLAGS) -DNDEBUG
+GUI_LDLIBS =	-framework AppKit -framework Foundation -framework CoreGraphics -framework CoreDisplay -framework IOKit -framework Carbon -lobjc
+
+$(APP_BIN): $(SRC_DIR)/m1ddc_gui.c $(LIB).a $(LIB).h Makefile
+	@$(MKDIR) $(APP_BUNDLE)/Contents/MacOS
+	@$(CC) $(APP_CFLAGS) $< $(LIB_DIR)/$(LIB).a $(GUI_LDLIBS) -o $@
+	@printf '<?xml version="1.0" encoding="UTF-8"?>\n\
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n\
+<plist version="1.0">\n\
+<dict>\n\
+	<key>CFBundleDevelopmentRegion</key>\n\
+	<string>en</string>\n\
+	<key>CFBundleDisplayName</key>\n\
+	<string>m1ddc GUI</string>\n\
+	<key>CFBundleExecutable</key>\n\
+	<string>$(APP_NAME)</string>\n\
+	<key>CFBundleIdentifier</key>\n\
+	<string>com.anmolbyte.m1ddc-wrapper</string>\n\
+	<key>CFBundleInfoDictionaryVersion</key>\n\
+	<string>6.0</string>\n\
+	<key>CFBundleName</key>\n\
+	<string>$(APP_NAME)</string>\n\
+	<key>CFBundlePackageType</key>\n\
+	<string>APPL</string>\n\
+	<key>CFBundleShortVersionString</key>\n\
+	<string>1.0.0</string>\n\
+	<key>CFBundleVersion</key>\n\
+	<string>1</string>\n\
+	<key>LSMinimumSystemVersion</key>\n\
+	<string>12.0</string>\n\
+	<key>LSUIElement</key>\n\
+	<true/>\n\
+	<key>NSHighResolutionCapable</key>\n\
+	<true/>\n\
+</dict>\n\
+</plist>\n' > $(APP_PLIST)
+	@printf "Created app bundle \"$(APP_BUNDLE)\"\n"
+
 # -- RULES
 
-.DEFAULT_GOAL := binary
+.DEFAULT_GOAL := all
 
-all: binary lib
+all: binary lib gui
 
 binary: $(NAME)
 
 lib: $(LIB).a $(LIB).h
+
+gui: $(APP_BIN)
+
+test: $(SRC_DIR)/m1ddc_gui.c $(LIB).a $(LIB).h
+	@$(CC) $(GUI_CFLAGS) -DM1DDC_GUI_TEST -fsanitize=address,undefined -g $< $(LIB_DIR)/$(LIB).a -framework Foundation -framework CoreGraphics -framework CoreDisplay -framework IOKit -framework Carbon -lobjc -o $(TEST_BIN)
+	@./$(TEST_BIN)
+	@$(RM) $(TEST_BIN)
+	@$(RMDIR) $(TEST_BIN).dSYM
 
 clean:
 	@if [ -e $(OBJ_DIR) ]; then \
@@ -116,6 +169,17 @@ fclean: clean
 		$(RMDIR) $(LIB_DIR); \
 		printf "Library deleted\n"; \
 	fi;
+	@if [ -e $(APP_BUNDLE) ]; then \
+		$(RMDIR) $(APP_BUNDLE); \
+		printf "App bundle deleted\n"; \
+	fi;
+	@if [ -e $(TEST_BIN) ]; then \
+		$(RM) $(TEST_BIN); \
+		printf "Test binary deleted\n"; \
+	fi;
+	@if [ -e $(TEST_BIN).dSYM ]; then \
+		$(RMDIR) $(TEST_BIN).dSYM; \
+	fi;
 
 re: fclean all
 
@@ -123,7 +187,7 @@ install:
 	/bin/mkdir -p $(BIN_DIR)
 	sudo /usr/bin/install -s -m 0755 $(NAME) $(BIN_DIR)
 
-.PHONY: all lib clean fclean re install
+.PHONY: all lib binary gui test clean fclean re install
 
 -include $(OBJECTS:.o=.d)
 

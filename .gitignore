@@ -10,6 +10,9 @@
 .objects/
 library/
 m1ddc
+m1ddc-gui.app/
+test_m1ddc_gui
+*.dSYM/
 
 # macOS related files
 .DS_Store
