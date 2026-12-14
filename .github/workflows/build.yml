@@ -24,7 +24,12 @@ jobs:
 
       - name: Package bundles
         run: |
-          ditto -c -k --sequesterRsrc --keepParent m1ddc-gui.app m1ddc-gui-macos-arm64.zip
+          rm -rf dmg_stage
+          mkdir -p dmg_stage
+          ditto m1ddc-gui.app dmg_stage/m1ddc-gui.app
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create -volname "m1ddc GUI" -srcfolder dmg_stage -ov -format UDZO m1ddc-gui-macos-arm64.dmg
+          rm -rf dmg_stage
           zip -j m1ddc-cli-macos-arm64.zip m1ddc
 
       - name: Upload build artifacts
@@ -32,7 +37,7 @@ jobs:
         with:
           name: m1ddc-macos-arm64
           path: |
-            m1ddc-gui-macos-arm64.zip
+            m1ddc-gui-macos-arm64.dmg
             m1ddc-cli-macos-arm64.zip
 
       - name: Attach assets to release
@@ -41,6 +46,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release upload "${{ github.event.release.tag_name }}" \
-            m1ddc-gui-macos-arm64.zip \
+            m1ddc-gui-macos-arm64.dmg \
             m1ddc-cli-macos-arm64.zip \
             --clobber
