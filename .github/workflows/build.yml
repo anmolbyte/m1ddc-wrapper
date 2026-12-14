@@ -1,0 +1,46 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and run tests
+        run: |
+          make re
+          make test
+
+      - name: Package bundles
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent m1ddc-gui.app m1ddc-gui-macos-arm64.zip
+          zip -j m1ddc-cli-macos-arm64.zip m1ddc
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: m1ddc-macos-arm64
+          path: |
+            m1ddc-gui-macos-arm64.zip
+            m1ddc-cli-macos-arm64.zip
+
+      - name: Attach assets to release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            m1ddc-gui-macos-arm64.zip \
+            m1ddc-cli-macos-arm64.zip \
+            --clobber

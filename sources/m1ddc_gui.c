@@ -57,9 +57,9 @@ typedef struct objc_object NSString;
 #define APP_VERSION         "1.0.0"
 #define IPC_PORT_NAME       "com.anmolbyte.m1ddc-wrapper.ipc"
 
-#define MAX_APP_MONITORS    16
-#define MAX_KNOWN_MONITORS  32
-#define MAX_SHORTCUT_RULES  64
+#define MAX_APP_MONITORS    32
+#define MAX_KNOWN_MONITORS  64
+#define MAX_SHORTCUT_RULES  128
 
 #define VCP_LUMINANCE       LUMINANCE
 #define VCP_CONTRAST        CONTRAST
@@ -67,6 +67,9 @@ typedef struct objc_object NSString;
 #define VCP_MUTE            MUTE
 #define VCP_INPUT           INPUT
 #define VCP_POWER_MODE      STANDBY
+#define VCP_RED             RED
+#define VCP_GREEN           GREEN
+#define VCP_BLUE            BLUE
 
 /* AppKit constants verified from macOS SDK */
 enum {
@@ -106,7 +109,9 @@ enum {
     AK_ViewMaxYMargin    = 32,
     AK_NoBorder          = 0,
     AK_NoTitle           = 0,
-    AK_FocusRingNone     = 1
+    AK_FocusRingNone     = 1,
+    AK_ImageOnly         = 1,
+    AK_ImageScaleNone    = 2
 };
 
 #define AK_FONT_REGULAR     0.0
@@ -120,7 +125,10 @@ typedef enum {
     DDC_FEATURE_VOLUME     = 2,
     DDC_FEATURE_POWER_MODE = 3,
     DDC_FEATURE_MUTE       = 4,
-    DDC_FEATURE_INPUT      = 5
+    DDC_FEATURE_INPUT      = 5,
+    DDC_FEATURE_RED        = 6,
+    DDC_FEATURE_GREEN      = 7,
+    DDC_FEATURE_BLUE       = 8
 } DdcFeatureType;
 
 typedef enum {
@@ -254,6 +262,7 @@ static inline unsigned long umsg0(id o, const char *s) { return ((unsigned long 
 static inline BOOL bmsg0(id o, const char *s) { return ((BOOL (*)(id, SEL))(void *)objc_msgSend)(o, S(s)); }
 static inline BOOL bmsg1_id(id o, const char *s, id a) { return ((BOOL (*)(id, SEL, id))(void *)objc_msgSend)(o, S(s), a); }
 static inline CGRect rmsg0(id o, const char *s) { return ((CGRect (*)(id, SEL))(void *)objc_msgSend)(o, S(s)); }
+static inline CGSize szmsg1_id(id o, const char *s, id a) { return ((CGSize (*)(id, SEL, id))(void *)objc_msgSend)(o, S(s), a); }
 
 static id ns_str(const char *utf8) {
     return msg1_cstr(C("NSString"), "stringWithUTF8String:", utf8 ? utf8 : "");
@@ -897,9 +906,12 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *s, bool requ
                 else if (strcasecmp(fs, "PowerMode") == 0 || strcasecmp(fs, "Power") == 0 || strcmp(fs, "3") == 0) r->feature = DDC_FEATURE_POWER_MODE;
                 else if (strcasecmp(fs, "Mute") == 0 || strcmp(fs, "4") == 0) r->feature = DDC_FEATURE_MUTE;
                 else if (strcasecmp(fs, "Input") == 0 || strcasecmp(fs, "InputSource") == 0 || strcmp(fs, "5") == 0) r->feature = DDC_FEATURE_INPUT;
+                else if (strcasecmp(fs, "Red") == 0 || strcasecmp(fs, "RedGain") == 0 || strcmp(fs, "6") == 0) r->feature = DDC_FEATURE_RED;
+                else if (strcasecmp(fs, "Green") == 0 || strcasecmp(fs, "GreenGain") == 0 || strcmp(fs, "7") == 0) r->feature = DDC_FEATURE_GREEN;
+                else if (strcasecmp(fs, "Blue") == 0 || strcasecmp(fs, "BlueGain") == 0 || strcmp(fs, "8") == 0) r->feature = DDC_FEATURE_BLUE;
             } else if (vf && vf->type == JSON_NUMBER) {
                 int fv = (int)vf->u.num_val;
-                if (fv >= 0 && fv <= 5) r->feature = (DdcFeatureType)fv;
+                if (fv >= 0 && fv <= 8) r->feature = (DdcFeatureType)fv;
             }
 
             JsonValue *va = json_object_get(it, "Action");
@@ -971,8 +983,12 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *s, bool requ
             m->serial = (uint32_t)json_get_int(it, "Serial", 0);
             copy_str(m->device_name, sizeof(m->device_name), json_get_str(it, "DeviceName", ""));
             copy_str(m->system_model_name, sizeof(m->system_model_name), json_get_str(it, "SystemModelName", "Display"));
-            copy_str(m->nickname, sizeof(m->nickname), json_get_str(it, "Nickname", ""));
             m->is_internal = json_get_bool(it, "IsInternal", false);
+            if (m->is_internal) {
+                m->nickname[0] = '\0';
+            } else {
+                copy_str(m->nickname, sizeof(m->nickname), json_get_str(it, "Nickname", ""));
+            }
             int lb = json_get_int(it, "LastBrightness", 50);
             if (lb < 0) lb = 0;
             if (lb > 100) lb = 100;
@@ -980,7 +996,8 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *s, bool requ
             copy_str(m->first_seen, sizeof(m->first_seen), json_get_str(it, "FirstSeen", ""));
             copy_str(m->last_seen, sizeof(m->last_seen), json_get_str(it, "LastSeen", ""));
             const char *disp = json_get_str(it, "DisplayName", "");
-            if (m->nickname[0]) copy_str(m->display_name, sizeof(m->display_name), m->nickname);
+            if (m->is_internal) copy_str(m->display_name, sizeof(m->display_name), m->system_model_name);
+            else if (m->nickname[0]) copy_str(m->display_name, sizeof(m->display_name), m->nickname);
             else if (*disp) copy_str(m->display_name, sizeof(m->display_name), disp);
             else copy_str(m->display_name, sizeof(m->display_name), m->system_model_name);
         }
@@ -1013,6 +1030,9 @@ static JsonValue *settings_build_json(const AppSettings *s) {
                 case DDC_FEATURE_POWER_MODE: feat_s = "PowerMode"; break;
                 case DDC_FEATURE_MUTE:       feat_s = "Mute"; break;
                 case DDC_FEATURE_INPUT:      feat_s = "Input"; break;
+                case DDC_FEATURE_RED:        feat_s = "Red"; break;
+                case DDC_FEATURE_GREEN:      feat_s = "Green"; break;
+                case DDC_FEATURE_BLUE:       feat_s = "Blue"; break;
                 default: break;
             }
             json_object_set(o, "Feature", json_new_string(feat_s));
@@ -1258,15 +1278,21 @@ static bool startup_set(bool enable) {
 typedef int  (*pfnDSGetBrightness)(CGDirectDisplayID, float *);
 typedef int  (*pfnDSSetBrightness)(CGDirectDisplayID, float);
 typedef bool (*pfnDSCanChange)(CGDirectDisplayID);
+typedef void (*DSBrightnessCallback)(void *center, void *observer, CFStringRef name,
+                                     const void *object, CFDictionaryRef user_info);
+typedef int  (*pfnDSRegisterBrightness)(CGDirectDisplayID, void *, DSBrightnessCallback);
+typedef int  (*pfnDSUnregisterBrightness)(CGDirectDisplayID, void *);
 typedef double (*pfnCDGetUserBri)(CGDirectDisplayID);
 typedef void   (*pfnCDSetUserBri)(CGDirectDisplayID, double);
 
 static pthread_once_t g_dsOnce = PTHREAD_ONCE_INIT;
-static pfnDSGetBrightness g_dsGet = NULL;
-static pfnDSSetBrightness g_dsSet = NULL;
-static pfnDSCanChange     g_dsCan = NULL;
-static pfnCDGetUserBri    g_cdGet = NULL;
-static pfnCDSetUserBri    g_cdSet = NULL;
+static pfnDSGetBrightness        g_dsGet = NULL;
+static pfnDSSetBrightness        g_dsSet = NULL;
+static pfnDSCanChange            g_dsCan = NULL;
+static pfnDSRegisterBrightness   g_dsReg = NULL;
+static pfnDSUnregisterBrightness g_dsUnreg = NULL;
+static pfnCDGetUserBri           g_cdGet = NULL;
+static pfnCDSetUserBri           g_cdSet = NULL;
 
 static void init_display_services(void) {
     void *ds = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY);
@@ -1274,6 +1300,8 @@ static void init_display_services(void) {
         g_dsGet = (pfnDSGetBrightness)dlsym(ds, "DisplayServicesGetBrightness");
         g_dsSet = (pfnDSSetBrightness)dlsym(ds, "DisplayServicesSetBrightness");
         g_dsCan = (pfnDSCanChange)dlsym(ds, "DisplayServicesCanChangeBrightness");
+        g_dsReg = (pfnDSRegisterBrightness)dlsym(ds, "DisplayServicesRegisterForBrightnessChangeNotifications");
+        g_dsUnreg = (pfnDSUnregisterBrightness)dlsym(ds, "DisplayServicesUnregisterForBrightnessChangeNotifications");
     }
     void *cd = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY);
     if (cd) {
@@ -1281,6 +1309,11 @@ static void init_display_services(void) {
         g_cdSet = (pfnCDSetUserBri)dlsym(cd, "CoreDisplay_Display_SetUserBrightness");
     }
 }
+
+#ifndef M1DDC_GUI_TEST
+static void main_sync_ds_notifications_cb(void *ctx);
+static void unregister_all_builtin_brightness_notifications(void);
+#endif
 
 static bool native_can_change_brightness(CGDirectDisplayID id, bool is_builtin) {
     pthread_once(&g_dsOnce, init_display_services);
@@ -1360,6 +1393,16 @@ static int ddc_compute_next_value(int current_val, int action, int value, int mi
 }
 
 typedef struct {
+    bool has_cache;
+    int cached_val;
+    uint32_t max_val;
+    uint64_t last_ms;
+    bool pending;
+    bool is_set;
+    int pending_val;
+} DdcContState;
+
+typedef struct {
     bool has_contrast_cache;
     int cached_contrast;
     uint32_t contrast_max;
@@ -1391,7 +1434,10 @@ typedef struct {
     bool pending_input;
     int pending_input_val;
 
+    DdcContState rgb[3]; /* 0: Red (0x16), 1: Green (0x18), 2: Blue (0x1A) */
+
     uint64_t last_write_ms;
+    uint64_t last_native_write_ms;
 } DdcExtraState;
 
 static AppSettings *g_settings = NULL;
@@ -1410,6 +1456,7 @@ static bool            g_workerRunning = false;
 static bool            g_workerStop = false;
 static bool            g_workPending = false;
 static bool            g_refreshRequested = false;
+static bool            g_refreshScheduleRetry = false;
 
 static bool is_meaningful_serial(const char *s) {
     if (!s || !*s) return false;
@@ -1735,14 +1782,21 @@ static void sync_detected_monitors_with_settings(MonitorInfo *mons, int count) {
                 copy_str(km->last_seen, sizeof(km->last_seen), now_iso);
                 changed = true;
             }
-            if (km->nickname[0]) {
-                copy_str(m->nickname, sizeof(m->nickname), km->nickname);
-                copy_str(m->display_name, sizeof(m->display_name), km->nickname);
-            } else {
+            if (m->is_internal || km->is_internal) {
+                km->nickname[0] = '\0';
+                m->nickname[0] = '\0';
                 copy_str(m->display_name, sizeof(m->display_name), m->model_name);
+                copy_str(km->display_name, sizeof(km->display_name), km->system_model_name);
+            } else {
+                if (km->nickname[0]) {
+                    copy_str(m->nickname, sizeof(m->nickname), km->nickname);
+                    copy_str(m->display_name, sizeof(m->display_name), km->nickname);
+                } else {
+                    copy_str(m->display_name, sizeof(m->display_name), m->model_name);
+                }
+                copy_str(km->display_name, sizeof(km->display_name),
+                         km->nickname[0] ? km->nickname : km->system_model_name);
             }
-            copy_str(km->display_name, sizeof(km->display_name),
-                     km->nickname[0] ? km->nickname : km->system_model_name);
         } else if (g_settings->known_monitor_count < MAX_KNOWN_MONITORS) {
             KnownMonitorEntry *km = &g_settings->known_monitors[g_settings->known_monitor_count++];
             memset(km, 0, sizeof(*km));
@@ -1782,8 +1836,8 @@ static void brightness_refresh_monitors_internal(bool *out_any_ddc_read_failed) 
     id pool = pool_push();
 
     CGDisplayCount cgCount = 0;
-    CGDirectDisplayID cgIds[MAX_DISPLAYS];
-    if (CGGetOnlineDisplayList(MAX_DISPLAYS, cgIds, &cgCount) != kCGErrorSuccess) {
+    CGDirectDisplayID cgIds[MAX_APP_MONITORS];
+    if (CGGetOnlineDisplayList(MAX_APP_MONITORS, cgIds, &cgCount) != kCGErrorSuccess) {
         cgCount = 0;
     }
 
@@ -1915,8 +1969,8 @@ static void brightness_refresh_monitors_internal(bool *out_any_ddc_read_failed) 
     }
 
     /* Check direct external AVServices for monitors connected via USB-C/DP showing another input */
-    AVServiceInfos sinks[MAX_AVSERVICES];
-    int nbSinks = getAVServiceInfos(sinks, MAX_AVSERVICES);
+    AVServiceInfos sinks[MAX_APP_MONITORS];
+    int nbSinks = getAVServiceInfos(sinks, MAX_APP_MONITORS);
     for (int s = 0; s < nbSinks && detected_count < MAX_APP_MONITORS; s++) {
         if (sinks[s].edidStatus != kIOReturnSuccess) continue;
 
@@ -2011,6 +2065,10 @@ static void brightness_refresh_monitors_internal(bool *out_any_ddc_read_failed) 
                 new_extra[i].pending_input = false;
                 new_extra[i].last_contrast_ms = 0;
                 new_extra[i].last_volume_ms = 0;
+                for (int ch = 0; ch < 3; ch++) {
+                    new_extra[i].rgb[ch].pending = false;
+                    new_extra[i].rgb[ch].last_ms = 0;
+                }
                 if (!detected[i].has_ddc_read && !detected[i].is_internal && !detected[i].uses_display_services) {
                     detected[i].current_brightness = g_monitors[old].current_brightness;
                 }
@@ -2037,6 +2095,9 @@ static void brightness_refresh_monitors_internal(bool *out_any_ddc_read_failed) 
     pthread_mutex_unlock(&g_physLock);
 
     free(detected);
+#ifndef M1DDC_GUI_TEST
+    dispatch_async_f(dispatch_get_main_queue(), NULL, main_sync_ds_notifications_cb);
+#endif
 }
 
 static void process_ddc_continuous_locked(int mon_idx, DDCTransport *io_ddc, const MonitorInfo *snap, long gen,
@@ -2108,14 +2169,16 @@ static void *brightness_worker_proc(void *arg) {
             break;
         }
         bool do_refresh = g_refreshRequested;
+        bool schedule_retry = g_refreshScheduleRetry;
         g_refreshRequested = false;
+        g_refreshScheduleRetry = false;
         g_workPending = false;
         pthread_mutex_unlock(&g_cs);
 
         if (do_refresh) {
             bool any_fail = false;
             brightness_refresh_monitors_internal(&any_fail);
-            dispatch_ui_sync(NULL, 0, true);
+            dispatch_ui_sync(NULL, (schedule_retry && any_fail) ? 1 : 0, true);
         }
 
         for (int i = 0; i < MAX_APP_MONITORS; i++) {
@@ -2167,9 +2230,17 @@ static void *brightness_worker_proc(void *arg) {
             bool pending_inp = g_extra[i].pending_input;
             int inp_val = g_extra[i].pending_input_val;
             g_extra[i].pending_input = false;
+
+            DdcContState rgb_snap[3];
+            bool any_rgb = false;
+            for (int ch = 0; ch < 3; ch++) {
+                rgb_snap[ch] = g_extra[i].rgb[ch];
+                if (rgb_snap[ch].pending) any_rgb = true;
+                g_extra[i].rgb[ch].pending = false;
+            }
             pthread_mutex_unlock(&g_cs);
 
-            if (!pending_bri && !pending_con && !pending_vol && !pending_pwr && !pending_mute && !pending_inp) {
+            if (!pending_bri && !pending_con && !pending_vol && !pending_pwr && !pending_mute && !pending_inp && !any_rgb) {
                 if (snap.ddc.service != NULL) CFRelease(snap.ddc.service);
                 continue;
             }
@@ -2183,6 +2254,11 @@ static void *brightness_worker_proc(void *arg) {
                 if (pending_bri) {
                     if (snap.uses_display_services || snap.is_internal) {
                         native_set_brightness_pct(snap.display_id, target_bri);
+                        pthread_mutex_lock(&g_cs);
+                        if (g_monitorGeneration == gen && i < g_monitorCount) {
+                            g_extra[i].last_native_write_ms = monotonic_ms();
+                        }
+                        pthread_mutex_unlock(&g_cs);
                     } else if (snap.ddc.service != NULL) {
                         pace_monitor_bus(&last_w);
                         uint32_t raw_max = (snap.max_brightness > 0) ? (uint32_t)snap.max_brightness : 100U;
@@ -2283,6 +2359,29 @@ static void *brightness_worker_proc(void *arg) {
                         pace_monitor_bus(&last_w);
                         ddc_write_vcp_raw_locked(i, &snap.ddc, &snap, gen, VCP_INPUT, (uint16_t)inp_val);
                     }
+
+                    static const uint8_t rgb_vcps[3] = { VCP_RED, VCP_GREEN, VCP_BLUE };
+                    static const char *const rgb_labels[3] = { "Red Gain", "Green Gain", "Blue Gain" };
+                    for (int ch = 0; ch < 3; ch++) {
+                        if (!rgb_snap[ch].pending) continue;
+                        pace_monitor_bus(&last_w);
+                        int nv = 0; uint32_t nmax = 100; bool upd = false;
+                        process_ddc_continuous_locked(i, &snap.ddc, &snap, gen, rgb_vcps[ch], rgb_labels[ch],
+                                                      rgb_snap[ch].has_cache, rgb_snap[ch].cached_val,
+                                                      rgb_snap[ch].max_val, rgb_snap[ch].last_ms,
+                                                      rgb_snap[ch].is_set, rgb_snap[ch].pending_val,
+                                                      &nv, &nmax, &upd);
+                        if (upd) {
+                            pthread_mutex_lock(&g_cs);
+                            if (g_monitorGeneration == gen && i < g_monitorCount) {
+                                g_extra[i].rgb[ch].has_cache = true;
+                                g_extra[i].rgb[ch].cached_val = nv;
+                                g_extra[i].rgb[ch].max_val = nmax;
+                                g_extra[i].rgb[ch].last_ms = monotonic_ms();
+                            }
+                            pthread_mutex_unlock(&g_cs);
+                        }
+                    }
                 }
 
                 pthread_mutex_lock(&g_cs);
@@ -2315,6 +2414,8 @@ static void brightness_init(AppSettings *settings) {
     g_workerStop = false;
     g_workPending = false;
     g_refreshRequested = false;
+    g_refreshScheduleRetry = false;
+    g_refreshScheduleRetry = false;
     pthread_mutex_unlock(&g_cs);
     if (pthread_create(&g_workerThread, NULL, brightness_worker_proc, NULL) == 0) {
         g_workerRunning = true;
@@ -2331,6 +2432,9 @@ static void brightness_cleanup(void) {
         pthread_join(g_workerThread, NULL);
         g_workerRunning = false;
     }
+#ifndef M1DDC_GUI_TEST
+    unregister_all_builtin_brightness_notifications();
+#endif
     pthread_mutex_lock(&g_physLock);
     pthread_mutex_lock(&g_cs);
     release_monitor_transports(g_monitors, g_monitorCount);
@@ -2340,11 +2444,16 @@ static void brightness_cleanup(void) {
 }
 
 #ifndef M1DDC_GUI_TEST
-static void brightness_request_refresh(void) {
+static void brightness_request_refresh_with_retry(bool schedule_retry_on_fail) {
     pthread_mutex_lock(&g_cs);
     g_refreshRequested = true;
+    if (schedule_retry_on_fail) g_refreshScheduleRetry = true;
     pthread_cond_signal(&g_workCond);
     pthread_mutex_unlock(&g_cs);
+}
+
+static void brightness_request_refresh(void) {
+    brightness_request_refresh_with_retry(false);
 }
 #endif
 
@@ -2392,6 +2501,60 @@ static void update_known_last_brightness(const char *hardware_id, int brightness
     settings_unlock();
 }
 
+static int brightness_get_native_display_ids(CGDirectDisplayID *out_ids, int cap) {
+    if (!out_ids || cap <= 0) return 0;
+    int count = 0;
+    pthread_mutex_lock(&g_cs);
+    for (int i = 0; i < g_monitorCount && count < cap; i++) {
+        if ((g_monitors[i].is_internal || g_monitors[i].uses_display_services) &&
+            g_monitors[i].display_id != 0) {
+            CGDirectDisplayID did = g_monitors[i].display_id;
+            bool dup = false;
+            for (int j = 0; j < count; j++) {
+                if (out_ids[j] == did) { dup = true; break; }
+            }
+            if (!dup) out_ids[count++] = did;
+        }
+    }
+    pthread_mutex_unlock(&g_cs);
+    return count;
+}
+
+static bool brightness_apply_native_push(CGDirectDisplayID did, int pct, uint64_t now_ms,
+                                         char *out_hw_id, size_t hw_cap) {
+    if (out_hw_id && hw_cap > 0) out_hw_id[0] = '\0';
+    if (did == 0) return false;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+
+    char matched[128] = "";
+    pthread_mutex_lock(&g_cs);
+    for (int i = 0; i < g_monitorCount; i++) {
+        if (!(g_monitors[i].is_internal || g_monitors[i].uses_display_services)) continue;
+        if (g_monitors[i].display_id != did) continue;
+        if (g_pendingWrite[i]) continue;
+        int cur = g_monitors[i].current_brightness;
+        if (cur == pct) continue;
+        /* Ignore +/-1% float quantization settle bounces immediately after our own native write. */
+        if (abs(pct - cur) <= 1 && g_extra[i].last_native_write_ms != 0 &&
+            now_ms >= g_extra[i].last_native_write_ms &&
+            (now_ms - g_extra[i].last_native_write_ms) < 150ULL) {
+            continue;
+        }
+        g_monitors[i].current_brightness = pct;
+        g_monitors[i].has_ddc_read = true;
+        g_targetBrightness[i] = pct;
+        copy_str(matched, sizeof(matched), g_monitors[i].hardware_id);
+        break;
+    }
+    pthread_mutex_unlock(&g_cs);
+
+    if (!matched[0]) return false;
+    update_known_last_brightness(matched, pct);
+    if (out_hw_id && hw_cap > 0) copy_str(out_hw_id, hw_cap, matched);
+    return true;
+}
+
 static bool brightness_set_by_hardware_id(const char *hardware_id, int brightness) {
     if (!hardware_id || !*hardware_id) return false;
     if (brightness < 0) brightness = 0;
@@ -2404,6 +2567,9 @@ static bool brightness_set_by_hardware_id(const char *hardware_id, int brightnes
             g_monitors[i].current_brightness = brightness;
             g_targetBrightness[i] = brightness;
             g_pendingWrite[i] = true;
+            if (g_monitors[i].is_internal || g_monitors[i].uses_display_services) {
+                g_extra[i].last_native_write_ms = monotonic_ms();
+            }
             g_workPending = true;
             copy_str(matched, sizeof(matched), g_monitors[i].hardware_id);
             pthread_cond_signal(&g_workCond);
@@ -2436,6 +2602,9 @@ static void brightness_adjust_feature(const char *target_id, int feature, int ac
             g_monitors[i].current_brightness = next;
             g_targetBrightness[i] = next;
             g_pendingWrite[i] = true;
+            if (g_monitors[i].is_internal || g_monitors[i].uses_display_services) {
+                g_extra[i].last_native_write_ms = monotonic_ms();
+            }
             copy_str(updated[upd_cnt].hw_id, sizeof(updated[upd_cnt].hw_id), g_monitors[i].hardware_id);
             updated[upd_cnt].val = next;
             upd_cnt++;
@@ -2468,6 +2637,13 @@ static void brightness_adjust_feature(const char *target_id, int feature, int ac
                 g_extra[i].pending_input = true;
                 g_extra[i].pending_input_val = value;
                 queued_any = true;
+            } else if (feature >= DDC_FEATURE_RED && feature <= DDC_FEATURE_BLUE) {
+                int ch = feature - DDC_FEATURE_RED;
+                queue_extra_continuous(&g_extra[i].rgb[ch].pending,
+                                       &g_extra[i].rgb[ch].is_set,
+                                       &g_extra[i].rgb[ch].pending_val,
+                                       action, value);
+                queued_any = true;
             }
         }
     }
@@ -2482,6 +2658,106 @@ static void brightness_adjust_feature(const char *target_id, int feature, int ac
         dispatch_ui_sync(updated[u].hw_id, updated[u].val, false);
     }
 }
+
+#ifndef M1DDC_GUI_TEST
+static CGDirectDisplayID g_dsRegIds[MAX_APP_MONITORS];
+static int g_dsRegCount = 0;
+
+static bool contains_display_id(const CGDirectDisplayID *ids, int count, CGDirectDisplayID target) {
+    for (int i = 0; i < count; i++) {
+        if (ids[i] == target) return true;
+    }
+    return false;
+}
+
+static void main_ds_sync_cb(void *ctx) {
+    CGDirectDisplayID did = (CGDirectDisplayID)(uintptr_t)ctx;
+    int pct = 0;
+    if (!native_get_brightness_pct(did, &pct)) return;
+    char hw_id[128] = "";
+    if (brightness_apply_native_push(did, pct, monotonic_ms(), hw_id, sizeof(hw_id)) && hw_id[0]) {
+        dispatch_ui_sync(hw_id, pct, false);
+    }
+}
+
+static void on_ds_brightness_changed(void *center, void *observer, CFStringRef name,
+                                     const void *object, CFDictionaryRef user_info) {
+    (void)center; (void)name; (void)object; (void)user_info;
+    CGDirectDisplayID did = (CGDirectDisplayID)(uintptr_t)observer;
+    if (did == 0) return;
+    dispatch_async_f(dispatch_get_main_queue(), (void *)(uintptr_t)did, main_ds_sync_cb);
+}
+
+static int brightness_sync_native_monitors_now(bool dispatch_ui) {
+    CGDirectDisplayID ids[MAX_APP_MONITORS];
+    int count = brightness_get_native_display_ids(ids, MAX_APP_MONITORS);
+    int updated = 0;
+    uint64_t now = monotonic_ms();
+    for (int i = 0; i < count; i++) {
+        int pct = 0;
+        if (!native_get_brightness_pct(ids[i], &pct)) continue;
+        char hw_id[128] = "";
+        if (brightness_apply_native_push(ids[i], pct, now, hw_id, sizeof(hw_id))) {
+            updated++;
+            if (dispatch_ui && hw_id[0]) {
+                dispatch_ui_sync(hw_id, pct, false);
+            }
+        }
+    }
+    return updated;
+}
+
+static void unregister_all_builtin_brightness_notifications(void) {
+    pthread_once(&g_dsOnce, init_display_services);
+    if (g_dsUnreg) {
+        for (int i = 0; i < g_dsRegCount; i++) {
+            g_dsUnreg(g_dsRegIds[i], (void *)(uintptr_t)g_dsRegIds[i]);
+        }
+    }
+    g_dsRegCount = 0;
+}
+
+static void sync_builtin_brightness_notifications(void) {
+    pthread_once(&g_dsOnce, init_display_services);
+    if (!g_dsReg || !g_dsUnreg) return;
+
+    CGDirectDisplayID desired[MAX_APP_MONITORS];
+    int desired_count = brightness_get_native_display_ids(desired, MAX_APP_MONITORS);
+
+    int kept = 0;
+    for (int i = 0; i < g_dsRegCount; i++) {
+        if (contains_display_id(desired, desired_count, g_dsRegIds[i])) {
+            g_dsRegIds[kept++] = g_dsRegIds[i];
+        } else {
+            g_dsUnreg(g_dsRegIds[i], (void *)(uintptr_t)g_dsRegIds[i]);
+            app_log("DisplayServices: unregistered brightness listener for ID %u", g_dsRegIds[i]);
+        }
+    }
+    g_dsRegCount = kept;
+
+    bool added = false;
+    for (int i = 0; i < desired_count && g_dsRegCount < MAX_APP_MONITORS; i++) {
+        if (!contains_display_id(g_dsRegIds, g_dsRegCount, desired[i])) {
+            int rc = g_dsReg(desired[i], (void *)(uintptr_t)desired[i], on_ds_brightness_changed);
+            if (rc == 0) {
+                g_dsRegIds[g_dsRegCount++] = desired[i];
+                added = true;
+                app_log("DisplayServices: registered brightness listener for ID %u", desired[i]);
+            } else {
+                app_log("DisplayServices: failed to register brightness listener for ID %u (rc=%d)", desired[i], rc);
+            }
+        }
+    }
+    if (added) {
+        brightness_sync_native_monitors_now(true);
+    }
+}
+
+static void main_sync_ds_notifications_cb(void *ctx) {
+    (void)ctx;
+    sync_builtin_brightness_notifications();
+}
+#endif
 
 static int compare_known_views(const void *a, const void *b) {
     const KnownMonitorView *va = (const KnownMonitorView *)a;
@@ -2563,6 +2839,47 @@ static int brightness_get_known_monitors(KnownMonitorView *out_list, int max_cou
     return out_count;
 }
 
+typedef struct {
+    int shown;          /* >= 1 (1 for 0 or 1 monitor; N for 2..max_slots) */
+    bool is_empty;      /* true when monitor_count == 0 */
+    bool overflow;      /* true when monitor_count > max_slots */
+    int overflow_rem;   /* extra monitors collapsed into final '+N' slot */
+    double cell_w;      /* fixed width per slot */
+    double pill_w;      /* outer rounded rect stroke path width */
+    double pill_h;      /* outer rounded rect stroke path height */
+    double img_w;       /* NSImage width in points */
+    double img_h;       /* NSImage height in points (20.0) */
+    double status_len;  /* -2.0 (NSSquareStatusItemLength) for <=1, else img_w + 4.0 */
+} PillLayout;
+
+static PillLayout pill_compute_layout(int monitor_count, int max_slots) {
+    PillLayout L;
+    memset(&L, 0, sizeof(L));
+    if (monitor_count < 0) monitor_count = 0;
+    if (max_slots < 10) max_slots = 10;
+    if (max_slots > MAX_APP_MONITORS) max_slots = MAX_APP_MONITORS;
+
+    if (monitor_count == 0) {
+        L.shown = 1;
+        L.is_empty = true;
+    } else if (monitor_count > max_slots) {
+        L.shown = max_slots;
+        L.overflow = true;
+        L.overflow_rem = monitor_count - (max_slots - 1);
+    } else {
+        L.shown = monitor_count;
+    }
+
+    L.img_w = 20.0 * (double)L.shown;
+    L.img_h = 20.0;
+    /* Keep outer stroke centered at 0.75 pt so ink never clips at 0 or img_w/img_h */
+    L.pill_w = L.img_w - 1.5;
+    L.pill_h = 18.5;
+    L.cell_w = L.pill_w / (double)L.shown;
+    L.status_len = (L.shown <= 1) ? -2.0 : (L.img_w + 4.0);
+    return L;
+}
+
 static bool brightness_set_nickname(const char *hardware_id, const char *nickname) {
     if (!hardware_id || !*hardware_id || !g_settings) return false;
     char trimmed[64];
@@ -2570,10 +2887,15 @@ static bool brightness_set_nickname(const char *hardware_id, const char *nicknam
     trim_inplace(trimmed);
 
     bool changed = false;
+    bool rejected = false;
     settings_lock();
     for (int k = 0; k < g_settings->known_monitor_count; k++) {
         if (strcasecmp(g_settings->known_monitors[k].hardware_id, hardware_id) == 0) {
             KnownMonitorEntry *km = &g_settings->known_monitors[k];
+            if (km->is_internal) {
+                rejected = true;
+                break;
+            }
             if (strcmp(km->nickname, trimmed) != 0) {
                 copy_str(km->nickname, sizeof(km->nickname), trimmed);
                 copy_str(km->display_name, sizeof(km->display_name),
@@ -2585,12 +2907,16 @@ static bool brightness_set_nickname(const char *hardware_id, const char *nicknam
     }
     settings_unlock();
 
+    if (rejected) return false;
+
     pthread_mutex_lock(&g_cs);
     for (int m = 0; m < g_monitorCount; m++) {
         if (strcasecmp(g_monitors[m].hardware_id, hardware_id) == 0) {
-            copy_str(g_monitors[m].nickname, sizeof(g_monitors[m].nickname), trimmed);
-            copy_str(g_monitors[m].display_name, sizeof(g_monitors[m].display_name),
-                     trimmed[0] ? trimmed : g_monitors[m].model_name);
+            if (!g_monitors[m].is_internal) {
+                copy_str(g_monitors[m].nickname, sizeof(g_monitors[m].nickname), trimmed);
+                copy_str(g_monitors[m].display_name, sizeof(g_monitors[m].display_name),
+                         trimmed[0] ? trimmed : g_monitors[m].model_name);
+            }
             break;
         }
     }
@@ -2994,18 +3320,18 @@ static void hotkeys_cleanup(void) {
 #define TAG_MON_NICK_BASE       1100
 #define TAG_MON_SLIDER_BASE     1200
 #define TAG_MON_REMOVE_BASE     1300
-#define TAG_HK_CLEAR_BASE       2100
-#define TAG_HK_DELETE_BASE      2200
-#define TAG_HK_ENABLE_BASE      2300
-#define TAG_HK_FEATURE_BASE     2400
-#define TAG_HK_TARGET_BASE      2500
-#define TAG_HK_ACTION_BASE      2600
-#define TAG_HK_VAL_BASE         2700
-#define TAG_HK_STEPPER_BASE     2800
-#define TAG_HK_POWER_BASE       2900
-#define TAG_HK_MUTE_BASE        3000
-#define TAG_HK_INPUT_PRE_BASE   3100
-#define TAG_HK_UNIT_BASE        3200
+#define TAG_HK_CLEAR_BASE       21000
+#define TAG_HK_DELETE_BASE      22000
+#define TAG_HK_ENABLE_BASE      23000
+#define TAG_HK_FEATURE_BASE     24000
+#define TAG_HK_TARGET_BASE      25000
+#define TAG_HK_ACTION_BASE      26000
+#define TAG_HK_VAL_BASE         27000
+#define TAG_HK_STEPPER_BASE     28000
+#define TAG_HK_POWER_BASE       29000
+#define TAG_HK_MUTE_BASE        30000
+#define TAG_HK_INPUT_PRE_BASE   31000
+#define TAG_HK_UNIT_BASE        32000
 
 static AppSettings g_appSettings;
 static id g_uiTarget = nil;
@@ -3070,6 +3396,7 @@ static uint64_t g_retrySeq = 0;
 static void rebuild_settings_page(bool reset_scroll);
 static void settings_ui_show(void);
 static void update_card_status_lbl(const UiRuleCard *c);
+static void update_tray_pill_icon(bool force_tooltip);
 
 /* HotkeyRecorderView ivar helpers */
 static ptrdiff_t g_hkBoxIvarOffset = -1;
@@ -3106,6 +3433,17 @@ static bool ui_is_editing_or_recording(void) {
     return false;
 }
 
+/* Display Reconfiguration & Delayed Wake Retry */
+typedef struct { uint64_t seq; } SeqBox;
+
+static void reconfig_retry_cb(void *ctx) {
+    SeqBox *b = (SeqBox *)ctx;
+    uint64_t seq = b ? b->seq : 0;
+    free(b);
+    if (seq != g_retrySeq) return;
+    brightness_request_refresh();
+}
+
 /* Main-thread UI sync queued from worker thread via GCD */
 typedef struct {
     bool full_refresh;
@@ -3118,11 +3456,22 @@ static void main_sync_cb(void *ctx) {
     if (!m) return;
 
     if (m->full_refresh) {
+        update_tray_pill_icon(true);
         if (g_settingsWnd) {
             if (ui_is_editing_or_recording()) {
                 g_pendingUiRebuild = true;
             } else {
                 rebuild_settings_page(false);
+            }
+        }
+        if (m->brightness != 0) {
+            /* Some monitors take ~1s after link-up/wake to start answering DDC/CI */
+            g_retrySeq++;
+            SeqBox *rb = (SeqBox *)malloc(sizeof(SeqBox));
+            if (rb) {
+                rb->seq = g_retrySeq;
+                dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 1500LL * NSEC_PER_MSEC),
+                                 dispatch_get_main_queue(), rb, reconfig_retry_cb);
             }
         }
     } else if (m->hw_id[0]) {
@@ -3148,8 +3497,17 @@ static void main_sync_cb(void *ctx) {
         for (int i = 0; i < g_menuSliderCount; i++) {
             if (strcasecmp(g_menuSliderIds[i], m->hw_id) == 0 && g_menuSliderLabels[i]) {
                 vmsg1_id(g_menuSliderLabels[i], "setStringValue:", ns_str(txt));
+                id rowView = msg0(g_menuSliderLabels[i], "superview");
+                if (rowView) {
+                    id sl = ((id (*)(id, SEL, long))(void *)objc_msgSend)(
+                        rowView, S("viewWithTag:"), (long)(TAG_MENU_SLIDER_BASE + i));
+                    if (sl && imsg0(sl, "integerValue") != m->brightness) {
+                        vmsg1_int(sl, "setIntegerValue:", m->brightness);
+                    }
+                }
             }
         }
+        update_tray_pill_icon(false);
     }
     free(m);
 }
@@ -3163,40 +3521,14 @@ static void dispatch_ui_sync(const char *hw_id, int brightness, bool full_refres
     dispatch_async_f(dispatch_get_main_queue(), m, main_sync_cb);
 }
 
-/* Display Reconfiguration & Delayed Wake Retry */
-typedef struct { uint64_t seq; } SeqBox;
-
-static void reconfig_retry_cb(void *ctx) {
-    SeqBox *b = (SeqBox *)ctx;
-    uint64_t seq = b ? b->seq : 0;
-    free(b);
-    if (seq != g_retrySeq) return;
-    brightness_request_refresh();
-}
-
 static void reconfig_debounced_cb(void *ctx) {
     SeqBox *b = (SeqBox *)ctx;
     uint64_t seq = b ? b->seq : 0;
     free(b);
     if (seq != g_reconfigSeq) return;
 
-    bool any_ddc_fail = false;
-    brightness_refresh_monitors_internal(&any_ddc_fail);
-    if (g_settingsWnd) {
-        if (ui_is_editing_or_recording()) g_pendingUiRebuild = true;
-        else rebuild_settings_page(false);
-    }
-
-    if (any_ddc_fail) {
-        /* Some monitors take ~1s after link-up/wake to start answering DDC/CI */
-        g_retrySeq++;
-        SeqBox *rb = (SeqBox *)malloc(sizeof(SeqBox));
-        if (rb) {
-            rb->seq = g_retrySeq;
-            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 1500LL * NSEC_PER_MSEC),
-                             dispatch_get_main_queue(), rb, reconfig_retry_cb);
-        }
-    }
+    /* Run display enumeration & DDC reads off the main queue so 10+ monitors never stall UI */
+    brightness_request_refresh_with_retry(true);
 }
 
 static void schedule_debounced_refresh(int delay_ms) {
@@ -3683,21 +4015,24 @@ static void rebuild_displays_hotkeys_page(double pageW, double *outH) {
             vmsg1_id(card, "addSubview:", subLbl);
             vmsg0(subLbl, "release");
 
-            row->nickField = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(242, 16, 150, 24));
-            vmsg1_bool(row->nickField, "setEditable:", YES);
-            vmsg1_bool(row->nickField, "setBezeled:", YES);
-            vmsg1_bool(row->nickField, "setDrawsBackground:", YES);
-            vmsg1_id(row->nickField, "setPlaceholderString:", ns_str("Nickname"));
-            vmsg1_id(row->nickField, "setStringValue:", ns_str(m->nickname));
-            vmsg1_int(row->nickField, "setTag:", TAG_MON_NICK_BASE + i);
-            vmsg1_id(row->nickField, "setDelegate:", g_uiTarget);
-            vmsg1_id(card, "addSubview:", row->nickField);
-            vmsg0(row->nickField, "release");
+            if (!m->is_internal) {
+                row->nickField = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(242, 16, 150, 24));
+                vmsg1_bool(row->nickField, "setEditable:", YES);
+                vmsg1_bool(row->nickField, "setBezeled:", YES);
+                vmsg1_bool(row->nickField, "setDrawsBackground:", YES);
+                vmsg1_id(row->nickField, "setPlaceholderString:", ns_str("Nickname"));
+                vmsg1_id(row->nickField, "setStringValue:", ns_str(m->nickname));
+                vmsg1_int(row->nickField, "setTag:", TAG_MON_NICK_BASE + i);
+                vmsg1_id(row->nickField, "setDelegate:", g_uiTarget);
+                vmsg1_id(card, "addSubview:", row->nickField);
+                vmsg0(row->nickField, "release");
+            }
 
+            double ctrlX = m->is_internal ? 242.0 : 406.0;
             if (m->is_connected) {
-                double slW = colW - 470.0;
+                double slW = colW - (ctrlX + 64.0);
                 if (slW < 110.0) slW = 110.0;
-                row->slider = msg1_rect(msg0(C("NSSlider"), "alloc"), "initWithFrame:", CGRectMake(406, 18, slW, 20));
+                row->slider = msg1_rect(msg0(C("NSSlider"), "alloc"), "initWithFrame:", CGRectMake(ctrlX, 18, slW, 20));
                 vmsg1_dbl(row->slider, "setMinValue:", 0.0);
                 vmsg1_dbl(row->slider, "setMaxValue:", 100.0);
                 vmsg1_int(row->slider, "setIntegerValue:", m->current_brightness);
@@ -3718,8 +4053,8 @@ static void rebuild_displays_hotkeys_page(double pageW, double *outH) {
                 vmsg1_id(card, "addSubview:", row->valLabel);
                 vmsg0(row->valLabel, "release");
             } else {
-                id offLbl = make_label("Offline", CGRectMake(408, 19, 70, 18), 11.5, AK_FONT_REGULAR,
-                                       msg0(C("NSColor"), "secondaryLabelColor"));
+                id offLbl = make_label("Offline", CGRectMake(m->is_internal ? 242.0 : 408.0, 19, 70, 18),
+                                       11.5, AK_FONT_REGULAR, msg0(C("NSColor"), "secondaryLabelColor"));
                 vmsg1_id(card, "addSubview:", offLbl);
                 vmsg0(offLbl, "release");
 
@@ -3828,8 +4163,11 @@ static void rebuild_displays_hotkeys_page(double pageW, double *outH) {
             vmsg1_id(cc->featurePop, "addItemWithTitle:", ns_str("Power Mode"));
             vmsg1_id(cc->featurePop, "addItemWithTitle:", ns_str("Mute"));
             vmsg1_id(cc->featurePop, "addItemWithTitle:", ns_str("Input Source"));
+            vmsg1_id(cc->featurePop, "addItemWithTitle:", ns_str("Red Gain"));
+            vmsg1_id(cc->featurePop, "addItemWithTitle:", ns_str("Green Gain"));
+            vmsg1_id(cc->featurePop, "addItemWithTitle:", ns_str("Blue Gain"));
             int fIdx = (int)r->feature;
-            if (fIdx < 0 || fIdx > 5) fIdx = 0;
+            if (fIdx < 0 || fIdx > 8) fIdx = 0;
             vmsg1_int(cc->featurePop, "selectItemAtIndex:", fIdx);
             vmsg1_id(card, "addSubview:", cc->featurePop);
             vmsg0(cc->featurePop, "release");
@@ -4155,6 +4493,10 @@ static void rebuild_status_menu(id menu) {
     vmsg0(menu, "removeAllItems");
     g_menuSliderCount = 0;
 
+    if (brightness_sync_native_monitors_now(false) > 0) {
+        update_tray_pill_icon(false);
+    }
+
     KnownMonitorView known[MAX_KNOWN_MONITORS];
     int n = brightness_get_known_monitors(known, MAX_KNOWN_MONITORS);
     bool pts = false;
@@ -4377,7 +4719,7 @@ static void imp_on_rule_feature(id self, SEL _cmd, id sender) {
     int idx = (int)(imsg0(sender, "tag") - TAG_HK_FEATURE_BASE);
     if (idx >= 0 && idx < g_uiCardCount && g_uiCards) {
         int sel = (int)imsg0(sender, "indexOfSelectedItem");
-        if (sel < 0 || sel > 5) return;
+        if (sel < 0 || sel > 8) return;
         settings_lock();
         int rIdx = find_rule_idx_locked(g_uiCards[idx].rule_id);
         if (rIdx >= 0) {
@@ -4594,6 +4936,7 @@ static void imp_text_did_end(id self, SEL _cmd, id note) {
 
     if (tag >= TAG_MON_NICK_BASE && tag < TAG_MON_NICK_BASE + MAX_KNOWN_MONITORS) {
         settings_save_locked(&g_appSettings);
+        update_tray_pill_icon(true);
     } else if (tag >= TAG_HK_VAL_BASE && tag < TAG_HK_VAL_BASE + MAX_SHORTCUT_RULES) {
         int idx = (int)(tag - TAG_HK_VAL_BASE);
         if (idx >= 0 && idx < g_uiCardCount && g_uiCards) {
@@ -4669,6 +5012,7 @@ static void imp_on_unit_changed(id self, SEL _cmd, id sender) {
             vmsg1_id(g_uiMonRows[i].valLabel, "setStringValue:", ns_str(vbuf));
         }
     }
+    update_tray_pill_icon(true);
 }
 
 static void imp_on_ddc_wait_stepper(id self, SEL _cmd, id sender) {
@@ -4745,6 +5089,7 @@ static void imp_on_import(id self, SEL _cmd, id sender) {
         brightness_refresh_monitors_internal(NULL);
         hotkeys_reload();
         rebuild_settings_page(false);
+        update_tray_pill_icon(true);
         if (g_genStatusLbl) {
             vmsg1_id(g_genStatusLbl, "setStringValue:", ns_str("Preferences imported and applied."));
             vmsg1_id(g_genStatusLbl, "setTextColor:", msg0(C("NSColor"), "systemGreenColor"));
@@ -4774,6 +5119,7 @@ static void imp_on_reset(id self, SEL _cmd, id sender) {
     brightness_refresh_monitors_internal(NULL);
     hotkeys_reload();
     rebuild_settings_page(false);
+    update_tray_pill_icon(true);
     if (g_genStatusLbl) {
         vmsg1_id(g_genStatusLbl, "setStringValue:", ns_str("All preferences reset to defaults."));
         vmsg1_id(g_genStatusLbl, "setTextColor:", msg0(C("NSColor"), "systemGreenColor"));
@@ -4814,8 +5160,9 @@ static void imp_window_will_close(id self, SEL _cmd, id note) {
     g_docView = nil;
     g_pendingUiRebuild = false;
 
-    /* Drop back to zero-Dock-footprint Accessory policy when Settings closes */
+    /* Release Dock tile context & drop back to zero-Dock-footprint Accessory policy */
     id app = msg0(C("NSApplication"), "sharedApplication");
+    vmsg1_id(app, "setApplicationIconImage:", nil);
     vmsg1_int(app, "setActivationPolicy:", AK_PolicyAccessory);
 }
 
@@ -4841,9 +5188,56 @@ static void imp_app_will_terminate(id self, SEL _cmd, id note) {
     brightness_cleanup();
 }
 
+static id g_appIconImg = nil;
+static uint64_t g_dockIconSeq = 0;
+
+static void apply_clear_dock_icon(id app) {
+    if (!app) app = msg0(C("NSApplication"), "sharedApplication");
+    if (!g_appIconImg) {
+        id bundle = msg0(C("NSBundle"), "mainBundle");
+        id img = bundle ? msg1_id(bundle, "imageForResource:", ns_str("AppIcon")) : nil;
+        if (img) {
+            vmsg0(img, "retain");
+            g_appIconImg = img;
+        }
+    }
+    if (g_appIconImg) {
+        id copy = msg0(g_appIconImg, "copy");
+        vmsg1_id(app, "setApplicationIconImage:", copy ? copy : g_appIconImg);
+        if (copy) vmsg0(copy, "release");
+        id tile = msg0(app, "dockTile");
+        if (tile) vmsg0(tile, "display");
+    }
+}
+
+static void delayed_dock_icon_cb(void *ctx) {
+    SeqBox *b = (SeqBox *)ctx;
+    uint64_t seq = b ? b->seq : 0;
+    free(b);
+    if (seq != g_dockIconSeq || !g_settingsWnd) return;
+    id app = msg0(C("NSApplication"), "sharedApplication");
+    if (imsg0(app, "activationPolicy") == AK_PolicyRegular) {
+        apply_clear_dock_icon(app);
+    }
+}
+
 static void settings_ui_show(void) {
     id app = msg0(C("NSApplication"), "sharedApplication");
     vmsg1_int(app, "setActivationPolicy:", AK_PolicyRegular);
+
+    /* Re-apply live Dock tile image every time Accessory->Regular creates a Dock tile,
+       preventing macOS Tahoe from wrapping the static bundle .icns in a gray squircle. */
+    apply_clear_dock_icon(app);
+    g_dockIconSeq++;
+    const int64_t delays_ms[2] = { 60, 250 };
+    for (int d = 0; d < 2; d++) {
+        SeqBox *b = (SeqBox *)malloc(sizeof(SeqBox));
+        if (b) {
+            b->seq = g_dockIconSeq;
+            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, delays_ms[d] * NSEC_PER_MSEC),
+                             dispatch_get_main_queue(), b, delayed_dock_icon_cb);
+        }
+    }
 
     if (g_settingsWnd) {
         vmsg1_id(g_settingsWnd, "makeKeyAndOrderFront:", nil);
@@ -4924,39 +5318,289 @@ static void settings_ui_show(void) {
     }
 }
 
-static id create_sun_tray_icon(void) {
-    /* 36x36 backing pixels rendered into an 18x18 Retina template NSImage */
-    int sz = 36;
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(NULL, (size_t)sz, (size_t)sz, 8, (size_t)(sz * 4),
-                                             cs, kCGImageAlphaPremultipliedLast);
-    CGColorSpaceRelease(cs);
-    if (!ctx) return nil;
+static CGColorSpaceRef g_pillCs = NULL;
+static id g_pillFont2 = nil;
+static id g_pillFont3 = nil;
+static id g_pillFontTiny = nil;
+static id g_pillAttrs2 = nil;
+static id g_pillAttrs3 = nil;
+static id g_pillAttrsTiny = nil;
 
-    CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 1.0);
-    CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 1.0);
-    CGContextSetLineWidth(ctx, 2.6);
-    CGContextSetLineCap(ctx, kCGLineCapRound);
+typedef struct {
+    bool valid;
+    int monitor_count;
+    int shown;
+    bool overflow;
+    double status_len;
+    int values[MAX_APP_MONITORS];
+} PillRenderCache;
 
-    double cx = sz * 0.5, cy = sz * 0.5, r = 6.2;
-    CGContextStrokeEllipseInRect(ctx, CGRectMake(cx - r, cy - r, r * 2.0, r * 2.0));
-    for (int k = 0; k < 8; k++) {
-        double a = (double)k * (M_PI / 4.0);
-        double x1 = cx + cos(a) * 10.2, y1 = cy + sin(a) * 10.2;
-        double x2 = cx + cos(a) * 14.0, y2 = cy + sin(a) * 14.0;
-        CGContextMoveToPoint(ctx, x1, y1);
-        CGContextAddLineToPoint(ctx, x2, y2);
-        CGContextStrokePath(ctx);
+static PillRenderCache g_pillCache = {0};
+static double g_pillLastStatusLen = -2.0;
+
+static id pill_make_attrs(id font, id color, id pstyle) {
+    id d = msg0(msg0(C("NSMutableDictionary"), "alloc"), "init");
+    ((void (*)(id, SEL, id, id))(void *)objc_msgSend)(d, S("setObject:forKey:"), font, ns_str("NSFont"));
+    ((void (*)(id, SEL, id, id))(void *)objc_msgSend)(d, S("setObject:forKey:"), color, ns_str("NSColor"));
+    ((void (*)(id, SEL, id, id))(void *)objc_msgSend)(d, S("setObject:forKey:"), pstyle, ns_str("NSParagraphStyle"));
+    return d;
+}
+
+static void pill_ensure_styles(void) {
+    if (g_pillCs) return;
+    g_pillCs = CGColorSpaceCreateDeviceRGB();
+    g_pillFont2 = ((id (*)(id, SEL, double, double))(void *)objc_msgSend)(
+        C("NSFont"), S("monospacedDigitSystemFontOfSize:weight:"), 9.5, AK_FONT_SEMIBOLD);
+    vmsg0(g_pillFont2, "retain");
+    g_pillFont3 = ((id (*)(id, SEL, double, double))(void *)objc_msgSend)(
+        C("NSFont"), S("monospacedDigitSystemFontOfSize:weight:"), 7.4, AK_FONT_BOLD);
+    vmsg0(g_pillFont3, "retain");
+    g_pillFontTiny = ((id (*)(id, SEL, double, double))(void *)objc_msgSend)(
+        C("NSFont"), S("monospacedDigitSystemFontOfSize:weight:"), 6.4, AK_FONT_BOLD);
+    vmsg0(g_pillFontTiny, "retain");
+
+    id pstyle = msg0(msg0(C("NSMutableParagraphStyle"), "alloc"), "init");
+    vmsg1_int(pstyle, "setAlignment:", AK_AlignCenter);
+    id blk = msg0(C("NSColor"), "blackColor");
+    g_pillAttrs2 = pill_make_attrs(g_pillFont2, blk, pstyle);
+    g_pillAttrs3 = pill_make_attrs(g_pillFont3, blk, pstyle);
+    g_pillAttrsTiny = pill_make_attrs(g_pillFontTiny, blk, pstyle);
+    vmsg0(pstyle, "release");
+}
+
+static int pill_get_max_slots(void) {
+    double screenW = 1440.0;
+    id scr = msg0(C("NSScreen"), "mainScreen");
+    if (!scr) {
+        id screens = msg0(C("NSScreen"), "screens");
+        if (screens && imsg0(screens, "count") > 0) {
+            scr = ((id (*)(id, SEL, unsigned long))(void *)objc_msgSend)(screens, S("objectAtIndex:"), 0UL);
+        }
     }
+    if (scr) {
+        CGRect f = rmsg0(scr, "frame");
+        if (f.size.width > 0.0) screenW = f.size.width;
+    }
+    /* Guarantee >= 10 slots while preventing massive arrays (>18..32) from hitting notched menu bars */
+    int slots = (int)((screenW * 0.25) / 20.0);
+    if (slots < 10) slots = 10;
+    if (slots > MAX_APP_MONITORS) slots = MAX_APP_MONITORS;
+    return slots;
+}
+
+static id create_pill_tray_icon(const PillLayout *L, const int *vals) {
+    id pool = pool_push();
+    pill_ensure_styles();
+
+    const double scale = 2.0;
+    int pxW = (int)(L->img_w * scale + 0.5);
+    int pxH = (int)(L->img_h * scale + 0.5);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, (size_t)pxW, (size_t)pxH, 8, (size_t)(pxW * 4),
+                                             g_pillCs, kCGImageAlphaPremultipliedLast);
+    if (!ctx) {
+        pool_pop(pool);
+        return nil;
+    }
+
+    CGContextScaleCTM(ctx, scale, scale);
+    id gctx = ((id (*)(id, SEL, CGContextRef, BOOL))(void *)objc_msgSend)(
+        C("NSGraphicsContext"), S("graphicsContextWithCGContext:flipped:"), ctx, NO);
+    if (gctx) {
+        vmsg0(C("NSGraphicsContext"), "saveGraphicsState");
+        vmsg1_id(C("NSGraphicsContext"), "setCurrentContext:", gctx);
+
+        id blk = msg0(C("NSColor"), "blackColor");
+        vmsg0(blk, "setStroke");
+        vmsg0(blk, "setFill");
+
+        id path = ((id (*)(id, SEL, CGRect, double, double))(void *)objc_msgSend)(
+            C("NSBezierPath"), S("bezierPathWithRoundedRect:xRadius:yRadius:"),
+            CGRectMake(0.75, 0.75, L->pill_w, L->pill_h), 4.5, 4.5);
+        vmsg1_dbl(path, "setLineWidth:", 1.25);
+        vmsg0(path, "stroke");
+
+        if (L->is_empty) {
+            /* Zero monitors: draw a compact sun inside the 18.5x18.5 square pill */
+            double cx = L->img_w * 0.5, cy = L->img_h * 0.5, r = 2.8;
+            CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 1.0);
+            CGContextSetLineWidth(ctx, 1.15);
+            CGContextSetLineCap(ctx, kCGLineCapRound);
+            CGContextStrokeEllipseInRect(ctx, CGRectMake(cx - r, cy - r, r * 2.0, r * 2.0));
+            for (int k = 0; k < 8; k++) {
+                double a = (double)k * (M_PI / 4.0);
+                CGContextMoveToPoint(ctx, cx + cos(a) * 4.4, cy + sin(a) * 4.4);
+                CGContextAddLineToPoint(ctx, cx + cos(a) * 6.0, cy + sin(a) * 6.0);
+                CGContextStrokePath(ctx);
+            }
+        } else {
+            CGContextSaveGState(ctx);
+            CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.5);
+            CGContextSetLineWidth(ctx, 1.0);
+            for (int i = 1; i < L->shown; i++) {
+                double sx = 0.75 + (double)i * L->cell_w;
+                CGContextMoveToPoint(ctx, sx, 1.35);
+                CGContextAddLineToPoint(ctx, sx, 18.65);
+                CGContextStrokePath(ctx);
+            }
+            CGContextRestoreGState(ctx);
+
+            for (int i = 0; i < L->shown; i++) {
+                char buf[16];
+                if (L->overflow && i == L->shown - 1) {
+                    if (L->overflow_rem > 99) copy_str(buf, sizeof(buf), "99+");
+                    else snprintf(buf, sizeof(buf), "+%d", L->overflow_rem);
+                } else {
+                    int v = vals[i];
+                    if (v < 0) v = 0;
+                    if (v > 100) v = 100;
+                    snprintf(buf, sizeof(buf), "%d", v);
+                }
+
+                id nsTxt = ns_str(buf);
+                bool three_char = (strlen(buf) >= 3);
+                id attrs = three_char ? g_pillAttrs3 : g_pillAttrs2;
+                CGSize sz = szmsg1_id(nsTxt, "sizeWithAttributes:", attrs);
+                if (sz.width > L->cell_w - 2.0) {
+                    attrs = g_pillAttrsTiny;
+                    sz = szmsg1_id(nsTxt, "sizeWithAttributes:", attrs);
+                }
+                id curCtx = msg0(C("NSGraphicsContext"), "currentContext");
+                CGContextRef cg = curCtx ? ((CGContextRef (*)(id, SEL))(void *)objc_msgSend)(curCtx, S("CGContext")) : NULL;
+                CFAttributedStringRef as = CFAttributedStringCreate(kCFAllocatorDefault, (CFStringRef)nsTxt, (CFDictionaryRef)attrs);
+                CTLineRef line = as ? CTLineCreateWithAttributedString(as) : NULL;
+                if (as) CFRelease(as);
+                double cellX = 0.75 + (double)i * L->cell_w;
+                if (cg && line) {
+                    CGRect gb = CTLineGetBoundsWithOptions(line, kCTLineBoundsUseGlyphPathBounds);
+                    if (CGRectIsNull(gb) || CGRectIsEmpty(gb)) {
+                        double fx = cellX + (L->cell_w - sz.width) * 0.5;
+                        double fy = 0.75 + (L->pill_h - sz.height) * 0.5;
+                        ((void (*)(id, SEL, CGRect, id))(void *)objc_msgSend)(
+                            nsTxt, S("drawInRect:withAttributes:"),
+                            CGRectMake(fx, fy, sz.width, sz.height), attrs);
+                    } else {
+                        /* Center actual vector glyph ink inside the pill/square with a subtle optical bias */
+                        double pillMidY = 0.75 + L->pill_h * 0.5 + 0.08;
+                        double tx = cellX + (L->cell_w - gb.size.width) * 0.5 - gb.origin.x;
+                        double tyBase = pillMidY - (gb.origin.y + gb.size.height * 0.5);
+                        CGContextSetTextMatrix(cg, CGAffineTransformIdentity);
+                        CGContextSetTextPosition(cg, tx, tyBase);
+                        CTLineDraw(line, cg);
+                    }
+                }
+                if (line) CFRelease(line);
+            }
+        }
+
+        vmsg0(C("NSGraphicsContext"), "restoreGraphicsState");
+    }
+
     CGImageRef cgImg = CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
-    if (!cgImg) return nil;
+    id img = nil;
+    if (cgImg) {
+        img = ((id (*)(id, SEL, CGImageRef, CGSize))(void *)objc_msgSend)(
+            msg0(C("NSImage"), "alloc"), S("initWithCGImage:size:"),
+            cgImg, CGSizeMake(L->img_w, L->img_h));
+        CGImageRelease(cgImg);
+        if (img) vmsg1_bool(img, "setTemplate:", YES);
+    }
+    pool_pop(pool);
+    return img; /* +1 retained or nil */
+}
 
-    id img = ((id (*)(id, SEL, CGImageRef, CGSize))(void *)objc_msgSend)(
-        msg0(C("NSImage"), "alloc"), S("initWithCGImage:size:"), cgImg, CGSizeMake(18.0, 18.0));
-    CGImageRelease(cgImg);
-    vmsg1_bool(img, "setTemplate:", YES);
-    return img;
+static void update_tray_pill_icon(bool force_tooltip) {
+    if (!g_statusItem) return;
+    id btn = msg0(g_statusItem, "button");
+    if (!btn) return;
+
+    KnownMonitorView known[MAX_KNOWN_MONITORS];
+    int n = brightness_get_known_monitors(known, MAX_KNOWN_MONITORS);
+    int vals[MAX_APP_MONITORS];
+    int connIdx[MAX_APP_MONITORS];
+    int connCount = 0;
+    for (int i = 0; i < n && connCount < MAX_APP_MONITORS; i++) {
+        if (!known[i].is_connected) continue;
+        int b = known[i].current_brightness;
+        if (b < 0) b = 0;
+        if (b > 100) b = 100;
+        vals[connCount] = b;
+        connIdx[connCount] = i;
+        connCount++;
+    }
+
+    int maxSlots = pill_get_max_slots();
+    PillLayout L = pill_compute_layout(connCount, maxSlots);
+
+    int cmpN = L.is_empty ? 0 : (L.overflow ? (L.shown - 1) : L.shown);
+    bool imageChanged = (!g_pillCache.valid ||
+                         g_pillCache.monitor_count != connCount ||
+                         g_pillCache.shown != L.shown ||
+                         g_pillCache.overflow != L.overflow ||
+                         fabs(g_pillCache.status_len - L.status_len) > 0.01);
+    if (!imageChanged) {
+        for (int i = 0; i < cmpN; i++) {
+            if (g_pillCache.values[i] != vals[i]) {
+                imageChanged = true;
+                break;
+            }
+        }
+    }
+
+    if (imageChanged) {
+        if (fabs(L.status_len - g_pillLastStatusLen) > 0.01) {
+            vmsg1_dbl(g_statusItem, "setLength:", L.status_len);
+            g_pillLastStatusLen = L.status_len;
+        }
+        id icon = create_pill_tray_icon(&L, vals);
+        if (icon) {
+            vmsg1_id(btn, "setTitle:", ns_str(""));
+            vmsg1_id(btn, "setImage:", icon);
+            vmsg0(icon, "release");
+        } else {
+            char fb[16];
+            if (connCount <= 0) copy_str(fb, sizeof(fb), "☀");
+            else snprintf(fb, sizeof(fb), "%d", vals[0]);
+            vmsg1_id(btn, "setImage:", nil);
+            vmsg1_id(btn, "setTitle:", ns_str(fb));
+        }
+
+        g_pillCache.valid = true;
+        g_pillCache.monitor_count = connCount;
+        g_pillCache.shown = L.shown;
+        g_pillCache.overflow = L.overflow;
+        g_pillCache.status_len = L.status_len;
+        for (int i = 0; i < cmpN; i++) g_pillCache.values[i] = vals[i];
+    }
+
+    if (imageChanged || force_tooltip) {
+        bool pts = false;
+        settings_lock();
+        pts = g_appSettings.use_points_for_brightness;
+        settings_unlock();
+
+        if (connCount == 0) {
+            vmsg1_id(btn, "setToolTip:", ns_str("m1ddc GUI — No displays detected"));
+        } else {
+            char tip[2048];
+            size_t pos = 0;
+            tip[0] = '\0';
+            for (int i = 0; i < connCount && pos + 8 < sizeof(tip); i++) {
+                const KnownMonitorView *kv = &known[connIdx[i]];
+                int wrote = snprintf(tip + pos, sizeof(tip) - pos, "%s%s: %d%s",
+                                     (i > 0) ? "\n" : "",
+                                     kv->display_name[0] ? kv->display_name : "Display",
+                                     vals[i], pts ? " pts" : "%");
+                if (wrote < 0) break;
+                if ((size_t)wrote >= sizeof(tip) - pos) {
+                    pos = sizeof(tip) - 1;
+                    break;
+                }
+                pos += (size_t)wrote;
+            }
+            vmsg1_id(btn, "setToolTip:", ns_str(tip));
+        }
+    }
 }
 
 static void setup_app_menus(id app) {
@@ -5136,20 +5780,20 @@ int main(int argc, char **argv) {
     setup_app_menus(app);
 
     brightness_init(&g_appSettings);
+    sync_builtin_brightness_notifications();
     hotkeys_init(&g_appSettings);
 
     /* Menu bar status item */
     id bar = msg0(C("NSStatusBar"), "systemStatusBar");
     g_statusItem = ((id (*)(id, SEL, double))(void *)objc_msgSend)(bar, S("statusItemWithLength:"), -2.0);
     vmsg0(g_statusItem, "retain");
+    g_pillLastStatusLen = -2.0;
     id btn = msg0(g_statusItem, "button");
-    id icon = create_sun_tray_icon();
-    if (btn && icon) {
-        vmsg1_id(btn, "setImage:", icon);
-        vmsg0(icon, "release");
-    } else if (btn) {
-        vmsg1_id(btn, "setTitle:", ns_str("☀"));
+    if (btn) {
+        vmsg1_uint(btn, "setImagePosition:", (unsigned long)AK_ImageOnly);
+        vmsg1_uint(btn, "setImageScaling:", (unsigned long)AK_ImageScaleNone);
     }
+    update_tray_pill_icon(true);
 
     g_statusMenu = msg0(msg0(C("NSMenu"), "alloc"), "init");
     vmsg1_id(g_statusMenu, "setDelegate:", g_uiTarget);
@@ -5441,6 +6085,26 @@ static int test_import_export_validation(void) {
     ASSERT_TRUE(imp.ddc_read_wait_ms == 90);
     ASSERT_TRUE(imp.shortcut_count == 1 && imp.shortcuts[0].feature == DDC_FEATURE_VOLUME);
 
+    /* RGB gain features serialize, parse, and queue cleanly */
+    AppSettings rgb_s;
+    settings_get_default(&rgb_s);
+    rgb_s.shortcut_count = 3;
+    for (int ch = 0; ch < 3; ch++) {
+        snprintf(rgb_s.shortcuts[ch].id, 64, "rgb-%d", ch);
+        snprintf(rgb_s.shortcuts[ch].accelerator, 128, "Ctrl+Opt+F%d", ch + 1);
+        copy_str(rgb_s.shortcuts[ch].target_monitor_id, 128, "ALL");
+        rgb_s.shortcuts[ch].feature = (DdcFeatureType)(DDC_FEATURE_RED + ch);
+        rgb_s.shortcuts[ch].action = (ch == 2) ? SHORTCUT_SET_TO : SHORTCUT_INCREASE;
+        rgb_s.shortcuts[ch].value = (ch == 2) ? 85 : 5;
+        rgb_s.shortcuts[ch].enabled = true;
+    }
+    ASSERT_TRUE(settings_export_to_file(&rgb_s, exp));
+    ASSERT_TRUE(settings_import_from_file(exp, &imp, err, sizeof(err)));
+    ASSERT_TRUE(imp.shortcut_count == 3);
+    ASSERT_TRUE(imp.shortcuts[0].feature == DDC_FEATURE_RED);
+    ASSERT_TRUE(imp.shortcuts[1].feature == DDC_FEATURE_GREEN);
+    ASSERT_TRUE(imp.shortcuts[2].feature == DDC_FEATURE_BLUE && imp.shortcuts[2].value == 85);
+
     FILE *f = fopen(bad, "wb"); ASSERT_TRUE(f != NULL); fputs("{}", f); fclose(f);
     ASSERT_TRUE(!settings_import_from_file(bad, &imp, err, sizeof(err)));
 
@@ -5483,6 +6147,7 @@ static int test_concurrency_and_worker_coalescing(void) {
     g_workerStop = false;
     g_workPending = false;
     g_refreshRequested = false;
+    g_refreshScheduleRetry = false;
     g_monitorCount = 2;
     memset(g_monitors, 0, sizeof(g_monitors));
     copy_str(g_monitors[0].hardware_id, 128, "MON_RACE_0");
@@ -5515,6 +6180,234 @@ static int test_concurrency_and_worker_coalescing(void) {
     return 0;
 }
 
+static int test_pill_layout_and_ten_monitors(void) {
+    printf("[TEST] Fixed-width pill geometry & 12+ monitor scale test...\n");
+
+    PillLayout l0 = pill_compute_layout(0, 18);
+    ASSERT_TRUE(l0.shown == 1 && l0.is_empty && !l0.overflow);
+    ASSERT_TRUE(fabs(l0.pill_w - l0.pill_h) < 1e-9);
+    ASSERT_TRUE(fabs(l0.img_w - 20.0) < 1e-9 && fabs(l0.img_h - 20.0) < 1e-9);
+    ASSERT_TRUE(fabs(l0.status_len - (-2.0)) < 1e-9);
+
+    PillLayout l1 = pill_compute_layout(1, 18);
+    ASSERT_TRUE(l1.shown == 1 && !l1.is_empty && !l1.overflow);
+    ASSERT_TRUE(fabs(l1.pill_w - l1.pill_h) < 1e-9);
+    ASSERT_TRUE(fabs(l1.img_w - 20.0) < 1e-9 && fabs(l1.img_h - 20.0) < 1e-9);
+    ASSERT_TRUE(fabs(l1.status_len - (-2.0)) < 1e-9);
+
+    PillLayout l2 = pill_compute_layout(2, 18);
+    ASSERT_TRUE(l2.shown == 2 && !l2.overflow);
+    ASSERT_TRUE(fabs(l2.img_w - 40.0) < 1e-9 && fabs(l2.pill_w - 38.5) < 1e-9);
+    ASSERT_TRUE(fabs(l2.cell_w - 19.25) < 1e-9);
+    ASSERT_TRUE(fabs(l2.status_len - 44.0) < 1e-9);
+
+    PillLayout l10 = pill_compute_layout(10, 10);
+    ASSERT_TRUE(l10.shown == 10 && !l10.overflow);
+    ASSERT_TRUE(fabs(l10.img_w - 200.0) < 1e-9 && fabs(l10.pill_w - 198.5) < 1e-9);
+    ASSERT_TRUE(fabs(l10.cell_w - 19.85) < 1e-9);
+    ASSERT_TRUE(fabs(l10.status_len - 204.0) < 1e-9);
+
+    PillLayout l12 = pill_compute_layout(12, 18);
+    ASSERT_TRUE(l12.shown == 12 && !l12.overflow);
+    ASSERT_TRUE(fabs(l12.img_w - 240.0) < 1e-9 && fabs(l12.status_len - 244.0) < 1e-9);
+
+    /* Overflow > max_slots collapses tail into '+N' cell without exceeding cap */
+    PillLayout l15 = pill_compute_layout(15, 12);
+    ASSERT_TRUE(l15.shown == 12 && l15.overflow && l15.overflow_rem == 4);
+    ASSERT_TRUE(fabs(l15.status_len - 244.0) < 1e-9);
+
+    /* Clamp guards */
+    PillLayout lClampLow = pill_compute_layout(10, 3);
+    ASSERT_TRUE(lClampLow.shown == 10 && !lClampLow.overflow);
+    PillLayout lClampHi = pill_compute_layout(40, 999);
+    ASSERT_TRUE(lClampHi.shown == MAX_APP_MONITORS && lClampHi.overflow);
+    ASSERT_TRUE(lClampHi.overflow_rem == 40 - (MAX_APP_MONITORS - 1));
+
+    /* End-to-end 12 monitors + 70 shortcut rules through settings & brightness engine */
+    AppSettings *s = (AppSettings *)calloc(1, sizeof(AppSettings));
+    ASSERT_TRUE(s != NULL);
+    settings_get_default(s);
+    for (int r = 0; r < 70; r++) {
+        BrightnessShortcutRule *rule = &s->shortcuts[s->shortcut_count++];
+        snprintf(rule->id, sizeof(rule->id), "rule_%d", r);
+        snprintf(rule->accelerator, sizeof(rule->accelerator), "Ctrl+Opt+F%d", (r % 12) + 1);
+        copy_str(rule->target_monitor_id, sizeof(rule->target_monitor_id), "ALL");
+        rule->feature = DDC_FEATURE_BRIGHTNESS;
+        rule->action = SHORTCUT_INCREASE;
+        rule->value = 5;
+        rule->enabled = true;
+    }
+    ASSERT_TRUE(settings_save(s));
+
+    g_settings = s;
+    MonitorInfo *det = (MonitorInfo *)calloc(12, sizeof(MonitorInfo));
+    ASSERT_TRUE(det != NULL);
+    for (int i = 0; i < 12; i++) {
+        snprintf(det[i].hardware_id, sizeof(det[i].hardware_id), "MON_10PLUS_%02d", i);
+        snprintf(det[i].model_name, sizeof(det[i].model_name), "Studio %02d", i);
+        snprintf(det[i].display_name, sizeof(det[i].display_name), "Studio %02d", i);
+        det[i].current_brightness = i * 8; /* 0 .. 88 */
+        det[i].max_brightness = 100;
+    }
+    sync_detected_monitors_with_settings(det, 12);
+
+    pthread_mutex_lock(&g_cs);
+    g_monitorCount = 12;
+    memset(g_monitors, 0, sizeof(g_monitors));
+    memcpy(g_monitors, det, sizeof(MonitorInfo) * 12);
+    pthread_mutex_unlock(&g_cs);
+    free(det);
+
+    brightness_adjust_feature("ALL", DDC_FEATURE_BRIGHTNESS, SHORTCUT_INCREASE, 10);
+    ASSERT_TRUE(brightness_set_by_hardware_id("MON_10PLUS_00", 100));
+    ASSERT_TRUE(brightness_set_by_hardware_id("MON_10PLUS_11", 0));
+
+    KnownMonitorView *views = (KnownMonitorView *)calloc(MAX_KNOWN_MONITORS, sizeof(KnownMonitorView));
+    ASSERT_TRUE(views != NULL);
+    int vn = brightness_get_known_monitors(views, MAX_KNOWN_MONITORS);
+    ASSERT_TRUE(vn == 12);
+    for (int i = 0; i < vn; i++) {
+        ASSERT_TRUE(views[i].is_connected);
+        if (strcmp(views[i].hardware_id, "MON_10PLUS_00") == 0) {
+            ASSERT_TRUE(views[i].current_brightness == 100);
+        } else if (strcmp(views[i].hardware_id, "MON_10PLUS_11") == 0) {
+            ASSERT_TRUE(views[i].current_brightness == 0);
+        } else {
+            int idx = atoi(views[i].hardware_id + 11);
+            int expected = idx * 8 + 10;
+            if (expected > 100) expected = 100;
+            ASSERT_TRUE(views[i].current_brightness == expected);
+        }
+    }
+    free(views);
+
+    AppSettings *reloaded = (AppSettings *)calloc(1, sizeof(AppSettings));
+    ASSERT_TRUE(reloaded != NULL);
+    ASSERT_TRUE(settings_save(s));
+    ASSERT_TRUE(settings_load(reloaded));
+    ASSERT_TRUE(reloaded->known_monitor_count == 12);
+    ASSERT_TRUE(reloaded->shortcut_count == 70);
+    free(reloaded);
+
+    pthread_mutex_lock(&g_cs);
+    g_monitorCount = 0;
+    memset(g_monitors, 0, sizeof(g_monitors));
+    pthread_mutex_unlock(&g_cs);
+    g_settings = NULL;
+    free(s);
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
+static int test_native_brightness_push_sync(void) {
+    printf("[TEST] Native built-in brightness push sync & echo/rounding guards...\n");
+    AppSettings *s = (AppSettings *)calloc(1, sizeof(AppSettings));
+    ASSERT_TRUE(s != NULL);
+    settings_get_default(s);
+    ASSERT_TRUE(settings_save(s));
+    g_settings = s;
+
+    MonitorInfo *det = (MonitorInfo *)calloc(2, sizeof(MonitorInfo));
+    ASSERT_TRUE(det != NULL);
+    copy_str(det[0].hardware_id, sizeof(det[0].hardware_id), "BUILTIN_APPLE_TEST");
+    copy_str(det[0].model_name, sizeof(det[0].model_name), "Built-in Display");
+    copy_str(det[0].display_name, sizeof(det[0].display_name), "Built-in Display");
+    det[0].display_id = 1;
+    det[0].is_internal = true;
+    det[0].uses_display_services = true;
+    det[0].has_ddc_read = true;
+    det[0].current_brightness = 50;
+    det[0].max_brightness = 100;
+
+    copy_str(det[1].hardware_id, sizeof(det[1].hardware_id), "EXT_DDC_TEST");
+    copy_str(det[1].model_name, sizeof(det[1].model_name), "External DDC");
+    copy_str(det[1].display_name, sizeof(det[1].display_name), "External DDC");
+    det[1].display_id = 2;
+    det[1].is_internal = false;
+    det[1].uses_display_services = false;
+    det[1].current_brightness = 40;
+    det[1].max_brightness = 100;
+
+    sync_detected_monitors_with_settings(det, 2);
+
+    pthread_mutex_lock(&g_cs);
+    g_monitorCount = 2;
+    memset(g_monitors, 0, sizeof(g_monitors));
+    memset(g_extra, 0, sizeof(g_extra));
+    memset(g_pendingWrite, 0, sizeof(g_pendingWrite));
+    memcpy(g_monitors, det, sizeof(MonitorInfo) * 2);
+    g_targetBrightness[0] = 50;
+    g_targetBrightness[1] = 40;
+    pthread_mutex_unlock(&g_cs);
+    free(det);
+
+    CGDirectDisplayID native_ids[MAX_APP_MONITORS];
+    ASSERT_TRUE(brightness_get_native_display_ids(native_ids, MAX_APP_MONITORS) == 1);
+    ASSERT_TRUE(native_ids[0] == 1);
+
+    char hw_id[128] = "";
+    /* Same value echo is ignored */
+    ASSERT_TRUE(!brightness_apply_native_push(1, 50, 1000, hw_id, sizeof(hw_id)));
+    /* Non-native external DDC ID is ignored */
+    ASSERT_TRUE(!brightness_apply_native_push(2, 75, 1000, hw_id, sizeof(hw_id)));
+
+    /* Keyboard notch push (50 -> 56) updates live + target + known settings */
+    ASSERT_TRUE(brightness_apply_native_push(1, 56, 1000, hw_id, sizeof(hw_id)));
+    ASSERT_TRUE(strcmp(hw_id, "BUILTIN_APPLE_TEST") == 0);
+    ASSERT_TRUE(g_monitors[0].current_brightness == 56);
+    ASSERT_TRUE(g_targetBrightness[0] == 56);
+
+    KnownMonitorView views[4];
+    int vn = brightness_get_known_monitors(views, 4);
+    ASSERT_TRUE(vn >= 1);
+    bool found = false;
+    for (int i = 0; i < vn; i++) {
+        if (strcmp(views[i].hardware_id, "BUILTIN_APPLE_TEST") == 0) {
+            ASSERT_TRUE(views[i].current_brightness == 56);
+            found = true;
+        }
+    }
+    ASSERT_TRUE(found);
+
+    /* Pending in-app write blocks stale push updates */
+    pthread_mutex_lock(&g_cs);
+    g_pendingWrite[0] = true;
+    g_extra[0].last_native_write_ms = 2000;
+    g_monitors[0].current_brightness = 80;
+    g_targetBrightness[0] = 80;
+    pthread_mutex_unlock(&g_cs);
+    ASSERT_TRUE(!brightness_apply_native_push(1, 62, 2020, hw_id, sizeof(hw_id)));
+
+    /* After write lands, +/-1% float quantization within 150ms is suppressed */
+    pthread_mutex_lock(&g_cs);
+    g_pendingWrite[0] = false;
+    pthread_mutex_unlock(&g_cs);
+    ASSERT_TRUE(!brightness_apply_native_push(1, 79, 2050, hw_id, sizeof(hw_id)));
+    ASSERT_TRUE(g_monitors[0].current_brightness == 80);
+
+    /* Larger real key change within 150ms or any change after 150ms applies immediately */
+    ASSERT_TRUE(brightness_apply_native_push(1, 79, 2200, hw_id, sizeof(hw_id)));
+    ASSERT_TRUE(g_monitors[0].current_brightness == 79);
+
+    /* Built-in display rejects nicknames; external display accepts nicknames */
+    ASSERT_TRUE(!brightness_set_nickname("BUILTIN_APPLE_TEST", "Laptop"));
+    ASSERT_STR_EQ(g_monitors[0].nickname, "");
+    ASSERT_STR_EQ(g_monitors[0].display_name, "Built-in Display");
+    ASSERT_TRUE(brightness_set_nickname("EXT_DDC_TEST", "SideMonitor"));
+    ASSERT_STR_EQ(g_monitors[1].nickname, "SideMonitor");
+
+    pthread_mutex_lock(&g_cs);
+    g_monitorCount = 0;
+    memset(g_monitors, 0, sizeof(g_monitors));
+    pthread_mutex_unlock(&g_cs);
+    g_settings = NULL;
+    free(s);
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
 int main(void) {
     const char *baseTmp = getenv("TMPDIR");
     if (!baseTmp || !*baseTmp) baseTmp = ".";
@@ -5531,6 +6424,8 @@ int main(void) {
     rc |= test_hotkey_parser_and_shared_dedup();
     rc |= test_import_export_validation();
     rc |= test_concurrency_and_worker_coalescing();
+    rc |= test_pill_layout_and_ten_monitors();
+    rc |= test_native_brightness_push_sync();
 
     /* Clean up scratch test dir */
     char cmd[1200];

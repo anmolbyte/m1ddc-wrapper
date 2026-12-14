@@ -1,59 +1,99 @@
-# m1ddc & m1ddc GUI
+# m1ddc-wrapper (`m1ddc-gui.app`)
 
-`m1ddc-gui.app` is an ultra-lightweight pure-C macOS menu bar & shortcut GUI wrapper around `m1ddc` (`sources/m1ddc_gui.c`), modeled on the brightness engine of [SmartTaskbarPlusPlus](https://github.com/anmolbyte/SmartTaskbarPlusPlus).
+An ultra-lightweight, pure-C macOS menu bar & global hotkey GUI wrapper around [`m1ddc`](https://github.com/waydabber/m1ddc), powered by a coalesced brightness engine modeled on [SmartTaskbarPlusPlus](https://github.com/anmolbyte/SmartTaskbarPlusPlus).
 
-### Wrapper Highlights
-- **Minimal resource usage**: Pure C11 + `libm1ddc.a` + Cocoa runtime (`objc_msgSend`) + Carbon `RegisterEventHotKey` with zero polling timers (`0.0%` idle CPU, zero background window GPU allocation).
-- **Per-monitor global shortcuts**: Map one or multiple keyboard shortcuts per display (or `All Displays`), covering Brightness, Contrast, Speaker Volume, Mute, Power Mode, and Input Source (`--silent` starts menu-bar-only).
-- **Tandem unplug persistence**: Displays are matched by canonical hardware ID (`vendor:model:serial`, with CoreGraphics UUID & EDID upgrades), keeping nicknames and shortcuts intact when tandem displays are unplugged or reconnected across ports.
-- **Coalesced brightness engine**: Optimistic target coalescing, single background worker thread, 30 ms per-bus pacing, 2-second hardware read cache for contrast/volume, VCP max scaling, stale handle reacquisition, and built-in/Apple DisplayServices support.
-- **Single-file wrapper**: All wrapper logic, GUI, JSON persistence, hotkey registration, and unit tests live in [`sources/m1ddc_gui.c`](sources/m1ddc_gui.c).
-
-### Building, Testing & Launching `m1ddc-gui.app`
-
-```shell
-# Build m1ddc CLI, libm1ddc.a, and m1ddc-gui.app
-make
-
-# Run ASan + UBSan unit & concurrency tests
-make test
-
-# Launch the GUI app
-open m1ddc-gui.app
-```
+All GUI, hotkey management, DDC scheduling, `DisplayServices` integration, JSON settings persistence, and unit/concurrency tests live in a single C file ([`sources/m1ddc_gui.c`](sources/m1ddc_gui.c)) statically linked against `libm1ddc.a`.
 
 ---
 
-# m1ddc (Original CLI)
+## Highlights
 
-This little tool controls external displays using DDC/CI on Apple Silicon Macs, including displays connected through USB-C/DisplayPort Alt Mode and supported built-in HDMI ports. Useful to embed in various scripts.
+- **Minimal Footprint (`0.0%` idle CPU)**: Built directly in C11 against AppKit/CoreGraphics/CoreText (`objc_msgSend`) and Carbon `RegisterEventHotKey`. Uses zero background polling timers and drops back to macOS Accessory mode (`LSUIElement`) when the Settings window closes.
+- **No Accessibility or Input Monitoring Prompts**:
+  - Global hotkeys use Carbon's `RegisterEventHotKey` with conflict detection.
+  - Built-in / Apple display brightness updates when using macOS keyboard brightness keys (`F1`/`F2`), Control Center, or Auto-Brightness are driven by `DisplayServices` push notifications rather than keyloggers or timers.
+- **Live Menu Bar Pill / Square Indicator**: Displays current brightness for connected monitors (in either `%` percentage or `pts` points) and opens per-monitor sliders on click.
+- **Multiple & Persistent Shortcuts Across Unplugs**:
+  - Bind one or many keyboard shortcuts per monitor, or target **All Displays**.
+  - Same hotkey can trigger multiple rules simultaneously.
+  - Monitors are tracked by persistent hardware ID (`vendor:model:serial`, upgraded from CG/EDID UUIDs), keeping shortcuts and external-monitor nicknames intact when tandem displays are unplugged, swapped between ports, or used in clamshell mode.
+- **Full DDC/CI Feature Support**: Shortcuts can control **Brightness**, **Contrast**, **Red / Green / Blue Gain**, **Speaker Volume**, **Mute**, **Power Mode**, and **Input Source** (with preset codes or custom VCP values).
+- **SmartTaskbar++ DDC Engine**: Optimistic UI coalescing, single dedicated worker thread, 30 ms per-monitor I2C bus pacing, 2-second hardware read cache for relative VCP adjustments, VCP max scaling, stale I2C handle reacquisition, wake/hotplug delayed retry, and direct `IOAVService` support for inactive inputs.
+- **Built-in vs External Ergonomics**:
+  - Built-in Apple displays automatically use native `DisplayServices` / `CoreDisplay` brightness with self-echo and rounding bounce suppression (no nickname clutter needed).
+  - External displays support custom nicknames, offline card preservation, and per-display forget controls.
 
-For a much more advanced CLI solution check out [BetterDisplay's CLI capabilities](https://github.com/waydabber/BetterDisplay/wiki/Integration-features,-CLI).
+---
 
-> [!WARNING]
-> Please note that this tool does not support Intel Macs. You can use [BetterDisplay](https://github.com/waydabber/BetterDisplay#readme) for free DDC control on all Macs and all ports.
+## Building, Testing & Launching
 
-## Prerequisites
-
-> [!NOTE]
-> You need `clang` from Apple's Command Line Tools (installs automatically if not present).
-
-## Installation
-
-Build the CLI from the project directory and show its help.
+Requires Apple Command Line Tools (`clang`, `make`) on macOS 12+ (Apple Silicon).
 
 ```shell
+# Build m1ddc CLI, libm1ddc.a static library, and m1ddc-gui.app
 make
+
+# Clean rebuild
+make re
+
+# Run ASan + UBSan unit & multithreaded concurrency test suite
+make test
+
+# Launch the GUI app (opens Settings; closing the window keeps it in the menu bar)
+open m1ddc-gui.app
+
+# Launch silently in the menu bar only
+./m1ddc-gui.app/Contents/MacOS/m1ddc-gui --silent
+```
+
+### Runtime Options (`m1ddc-gui`)
+
+| Flag | Effect |
+| --- | --- |
+| `--silent`, `--background` | Start as menu bar accessory without opening Settings. |
+| `--settings` | Force opening Settings on launch (or bring the running single instance to front via IPC). |
+| `--read-wait <ms>` | Override DDC/CI reply wait (`1`–`1000` ms; persisted value is also configurable in Settings → General & Backup). |
+
+### Data & Architecture Layout
+
+- **Source & Assets**:
+  - [`sources/m1ddc_gui.c`](sources/m1ddc_gui.c) — complete GUI, hotkey, brightness engine, JSON DOM, and test suite.
+  - [`sources/AppIcon.icns`](sources/AppIcon.icns) — transparent multi-resolution macOS app icon bundled into `m1ddc-gui.app/Contents/Resources/AppIcon.icns`.
+  - [`sources/`](sources) & [`headers/`](headers) — upstream `m1ddc` CLI (`ioregistry`, `i2c`, `avservice`, `m1ddc`).
+  - [`Makefile`](Makefile) — builds `m1ddc`, `library/libm1ddc.a`, `library/libm1ddc.h`, and `m1ddc-gui.app`.
+- **User Config**: `~/Library/Application Support/m1ddc-wrapper/settings.json` (plus JSON export/import from Settings → General & Backup).
+- **Login Item**: When **Start on Login** is enabled, writes `~/Library/LaunchAgents/com.anmolbyte.m1ddc-wrapper.plist` launching with `--silent`.
+
+---
+
+## Packaging as a Standalone App for Distribution
+
+`m1ddc-gui.app` statically links `libm1ddc.a` and uses only built-in macOS frameworks, so it has zero Homebrew or `/usr/local/bin/m1ddc` runtime dependencies. Locally built bundles are ad-hoc signed and run directly on your machine; to distribute standalone `.app`/`.dmg` releases to other users cleanly:
+
+1. **Developer ID Signing & Notarization**: Replace the ad-hoc `codesign --force --sign -` step in `Makefile` with a `Developer ID Application` certificate (`--options runtime --timestamp`) and submit a zip/dmg via `xcrun notarytool submit ... --wait`, then `xcrun stapler staple m1ddc-gui.app` (without this, Gatekeeper on other Macs quarantines/blocks downloaded builds). Note that direct `IOAVService` DDC/CI and `DisplayServices` require **non-sandboxed** distribution (outside the Mac App Store).
+2. **Launch-at-Login Relocation (`SMAppService` or Path Refresh)**: The current `LaunchAgents` plist records the executable path active when toggled on; if a user enables Launch at Login from `~/Downloads` and later moves `m1ddc-gui.app` to `/Applications`, the plist path becomes stale unless updated on launch or migrated to `SMAppService.mainApp` (macOS 13+).
+3. **DMG / ZIP Packaging & Auto-Update (Optional)**: Package into a compressed `.dmg` with an `/Applications` drop symlink (or distribute via Homebrew Cask), and optionally add an update checker (e.g. GitHub Releases / Sparkle) plus copyright/version metadata in `Info.plist`.
+4. **Architecture Scope**: `IOAVService` DDC/CI targets Apple Silicon (`arm64`) only; `Makefile` sets `-mmacosx-version-min=12.0` (`arm64` Mach-O).
+
+---
+
+# `m1ddc` (Underlying CLI)
+
+Controls external displays using DDC/CI on Apple Silicon Macs, including displays connected through USB-C/DisplayPort Alt Mode and supported built-in HDMI ports.
+
+> [!WARNING]
+> DDC/CI via `IOAVService` does not support Intel Macs. For free DDC control across all Macs and ports, see [BetterDisplay](https://github.com/waydabber/BetterDisplay#readme).
+
+## CLI Installation
+
+```shell
+make binary
 ./m1ddc
 ```
 
-Run `make install` after `make` to install the binary in `/usr/local/bin`. The examples below use
-`m1ddc` on your PATH. To run from the build directory, use `./m1ddc`.
+Run `make install` after `make` to install the CLI to `/usr/local/bin`. Run `make lib` to build `library/libm1ddc.a` and `library/libm1ddc.h`.
 
-For the static library and public header, run `make lib`. This creates `library/libm1ddc.a` and
-`library/libm1ddc.h`. Use `make all` to build both the CLI and the library.
-
-## Usage examples
+## CLI Usage Examples
 
 ```shell
 # Set contrast to 5 on the default display
@@ -73,16 +113,16 @@ m1ddc display 10ACB8A0-0000-0000-1419-0104A2435078 set input 15
 m1ddc --read-wait 80 get input
 ```
 
-## Options
+## CLI Options
 
-Put options before the command and any display selector. You can use them in either order.
+Put options before the command and any display selector:
 
 | Option | Effect |
 | --- | --- |
 | `-v`, `--verbose` | Print which display is used. |
-| `--read-wait ms` | Wait 1 to 1000 ms before reading a DDC reply. The default is 50 ms. Try a higher value if reads fail with `no valid reply`. |
+| `--read-wait ms` | Wait `1` to `1000` ms before reading a DDC reply (default `50` ms). |
 
-## Available commands
+## CLI Commands
 
 ```text
 m1ddc [options] [display <selector>] <command> <control> [value]
@@ -92,105 +132,33 @@ m1ddc help
 
 | Command | Result |
 | --- | --- |
-| `get <control>` | Print the current value as a number. For example, `get input` prints the selected input code. |
-| `max <control>` | Print the maximum value reported by the display. |
-| `set <control> <value>` | Write the supplied value directly and print `Writing N` on success. |
-| `chg <control> <delta>` | Add the signed delta to the current value, clamp it between zero and the reported maximum, then write it. `Writing N` shows the value sent. Use `get` for a readback. |
+| `get <control>` | Print the current value. |
+| `max <control>` | Print the maximum reported value. |
+| `set <control> <value>` | Write `<value>` and print `Writing N` on success. |
+| `chg <control> <delta>` | Read current + max, add signed `<delta>`, clamp `0..max`, and write. |
 
-`get` and `max` accept any control below when the display supports reading it. `chg` needs both
-the current and maximum values and is useful for controls such as brightness or volume.
-For `get`, `max` and `chg`, m1ddc makes up to four attempts to get a valid reply. If the display
-replies `Unsupported VCP code`, it stops immediately. A failed read exits with status 1 and
-`chg` skips the write.
-
-### Controls
-
-Aliases are case-sensitive. The display determines which controls and values it supports.
+### Supported Controls
 
 | Control | Alias | Values |
 | --- | --- | --- |
-| `luminance` | `l` | Brightness, usually 0 to 100. |
-| `contrast` | `c` | Contrast, usually 0 to 100. |
-| `red`, `green`, `blue` | `r`, `g`, `b` | Gain for each color channel, usually 0 to 100. |
-| `volume` | `v` | Volume, usually 0 to 100. |
-| `mute` | `m` | `on` or 1 mutes, `off` or 2 unmutes. |
-| `standby` | `s` | Numeric power mode (VCP 0xD6). Supported modes vary by display. |
-| `input` | `i` | Common input codes are DisplayPort 1 = 15, DisplayPort 2 = 16, HDMI 1 = 17, HDMI 2 = 18, USB-C = 27. |
-| `input-alt` | `I` | Alternate input control on some LG displays. DisplayPort 1 = 208, DisplayPort 2 = 209, HDMI 1 = 144, HDMI 2 = 145, USB-C / DP 3 = 210. |
-| `pbp` | `p` | PIP/PBP layout on some Dell displays (e.g. U3421W). Off = 0, small window = 33, large window = 34, 50/50 split = 36, 26/74 = 43, 74/26 = 44, 2x2 = 65. |
-| `pbp-input` | `pi` | Secondary Dell PIP/PBP input. DisplayPort 1 = 15, DisplayPort 2 = 16, HDMI 1 = 17, HDMI 2 = 18, HDMI 1 + HDMI 2 + DisplayPort 1 = 15953. |
-| `kvm` | `k` | Dell KVM. Set 1728 for USB 1–4 order or 65280 to switch to the next device on supported models. |
-| `asus-kvm` | | USB upstream on supported ASUS displays (e.g. XG27UCDMG) with Auto KVM disabled. USB-B = 2, USB-C = 3. |
+| `luminance` | `l` | Brightness, usually `0`–`100`. |
+| `contrast` | `c` | Contrast, usually `0`–`100`. |
+| `red`, `green`, `blue` | `r`, `g`, `b` | Color channel gain, usually `0`–`100`. |
+| `volume` | `v` | Speaker volume, usually `0`–`100`. |
+| `mute` | `m` | `on` (`1`) mutes, `off` (`2`) unmutes. |
+| `standby` | `s` | Numeric power mode (VCP `0xD6`). |
+| `input` | `i` | DP 1 = `15`, DP 2 = `16`, HDMI 1 = `17`, HDMI 2 = `18`, USB-C = `27`. |
+| `input-alt` | `I` | Alternate LG input codes (`208`, `209`, `144`, `145`, `210`). |
+| `pbp` | `p` | Dell PIP/PBP layout (`0`, `33`, `34`, `36`, `43`, `44`, `65`). |
+| `pbp-input` | `pi` | Secondary Dell PIP/PBP input (`15`, `16`, `17`, `18`, `15953`). |
+| `kvm` | `k` | Dell KVM switch (`1728`, `65280`). |
+| `asus-kvm` | | ASUS USB upstream (`2` = USB-B, `3` = USB-C). |
 
-## Display selection
+## Display Selection
 
-`display list` lists displays from the macOS scan, which checks up to eight online displays by default.
-Use `display N` with a number from this list, starting at 1. Use `display list detailed` for
-the attributes you can use to select a display by identifier. The list commands also accept
-`l` for `list`, `a` for `all`, and `d` for `detailed`.
+`display list` scans macOS displays (`display N` starts at `1`). `display list all` scans up to 8 external DDC services directly (`display serial=<alphanumeric_serial>` selects displays currently showing another input). Supported selection methods: `id`, `uuid`, `edid`, `seid`, `basic`, `ext`, `full`, `serial`.
 
-### Identification methods
+## Credits
 
-Use `display <method>=<value>` to select a display. A bare UUID is equivalent to `uuid=<system_uuid>`.
-
-| Method | Value |
-| --- | --- |
-| `id` | `<display_id>` |
-| `uuid` | `<system_uuid>` (default) |
-| `edid` | `<edid_uuid>` |
-| `seid` | `<alphanumeric_serial>:<edid_uuid>` |
-| `basic` | `<vendor>:<model>:<serial>` |
-| `ext` | `<vendor>:<model>:<serial>:<manufacturer>:<alphanumeric_serial>:<product_name>` |
-| `full` | `<vendor>:<model>:<serial>:<manufacturer>:<alphanumeric_serial>:<product_name>:<io_location>` |
-| `serial` | `<alphanumeric_serial>` from the direct `display list all` scan |
-
-### Displays showing another input
-
-A monitor showing another computer can disappear from the macOS display list while its DDC link to the
-Mac remains available. `display list all` scans up to eight external DDC services directly and reads
-their EDID. Use `display list all detailed` for extra attributes. An entry marked
-`no matching macOS display` means m1ddc could not match it to a display in the macOS scan.
-For an example of this setup, see [issue #26](https://github.com/waydabber/m1ddc/issues/26).
-
-**The two lists are numbered independently.** Always take the number for `display N` from
-`display list`. To select an entry from `display list all`, use `display serial=<alphanumeric_serial>`
-when the entry shows an EDID serial. If multiple entries report the same serial, the first match is used.
-
-```shell
-m1ddc display list all
-# [1] PG32UCDM (S9LMQS102814)
-# [2] PG32UCDM (SALMQS134621) - no matching macOS display
-m1ddc display serial=SALMQS134621 get input
-# 15
-m1ddc display serial=SALMQS134621 set input 27
-```
-
-Whether a monitor accepts DDC/CI on an inactive input depends on the model. The ASUS PG32UCDM, for
-example, can answer over USB-C. Try `get input` to see whether your monitor answers on that link.
-
-## Example use in a script
-
-Check out the following [hammerspoon](https://github.com/Hammerspoon/hammerspoon) script.
-
-This script allows you to control the volume of your external Display' brightness, contrast and volume via DDC (if you use an M1 Mac) using [m1ddc](https://github.com/waydabber/m1ddc) and also control your Yamaha AV Receiver through network. The script listens to the standard Apple keyboard media keys and shos the standard macOS Brightness and Volume OSDs via uses [showosd](https://github.com/waydabber/showosd) :
-
-https://gist.github.com/waydabber/3241fc146cef65131a42ce30e4b6eab7
-
-## BetterDisplay
-
-If you like m1ddc, you'll like [BetterDisplay](https://betterdisplay.pro) even better!
-
-BetterDisplay's CLI documentation: https://github.com/waydabber/BetterDisplay/wiki/Integration-features,-CLI
-
-## Raycast Extensions
-
-If you use [Raycast](https://raycast.com), there are extensions available for both m1ddc and BetterDisplay:
-
-- [Display Input Switcher](https://www.raycast.com/clins1994/display-input-switcher) — a GUI for m1ddc. It doesn't yet cover all m1ddc features — contributions are welcome via the [GitHub repository](https://github.com/clins1994/raycast-display-input-switcher) or through the [Raycast contribution guidelines](https://developers.raycast.com/basics/contribute-to-an-extension).
-- [BetterDisplay](https://www.raycast.com/pascal_burkhard/betterdisplay) — a Raycast extension for interacting with BetterDisplay.
-
-## Thanks
-
-Thanks to [@tao-j](https://github.com/tao-j) [@alin23](https://github.com/alin23), [@ybbond](https://github.com/ybbond)
-
-Enjoy!
+- Original `m1ddc` by [@waydabber](https://github.com/waydabber) — thanks to [@tao-j](https://github.com/tao-j), [@alin23](https://github.com/alin23), and [@ybbond](https://github.com/ybbond).
+- Wrapper brightness coalescing architecture inspired by [SmartTaskbarPlusPlus](https://github.com/anmolbyte/SmartTaskbarPlusPlus).

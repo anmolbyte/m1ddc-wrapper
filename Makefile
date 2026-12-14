@@ -6,12 +6,13 @@ LIB = 		lib$(NAME)
 
 # Compiler
 CC =		clang
-CFLAGS =	-Wall -Werror -Wextra -fmodules
+MIN_MACOS =	-mmacosx-version-min=12.0
+CFLAGS =	-Wall -Werror -Wextra -fmodules $(MIN_MACOS)
 CPPFLAGS =	-I $(INC_DIR)
 DEPFLAGS =	-MMD
 
 # Libraries
-LDLIBS =	-framework CoreDisplay
+LDLIBS =	-framework CoreDisplay $(MIN_MACOS)
 
 # Commands
 RM =		rm -f
@@ -95,14 +96,17 @@ $(LIB).h: $(LIB_DIR) $(LIB_HDRS)
 APP_NAME =		m1ddc-gui
 APP_BUNDLE =	$(APP_NAME).app
 APP_BIN =		$(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)
+APP_RES =		$(APP_BUNDLE)/Contents/Resources
+APP_ICON =		$(APP_RES)/AppIcon.icns
 APP_PLIST =		$(APP_BUNDLE)/Contents/Info.plist
 TEST_BIN =		test_m1ddc_gui
-GUI_CFLAGS =	-std=c11 -O2 -Wall -Wextra -Werror -I $(LIB_DIR)
+GUI_CFLAGS =	-std=c11 -O2 -Wall -Wextra -Werror $(MIN_MACOS) -I $(LIB_DIR)
 APP_CFLAGS =	$(GUI_CFLAGS) -DNDEBUG
 GUI_LDLIBS =	-framework AppKit -framework Foundation -framework CoreGraphics -framework CoreDisplay -framework IOKit -framework Carbon -lobjc
 
-$(APP_BIN): $(SRC_DIR)/m1ddc_gui.c $(LIB).a $(LIB).h Makefile
-	@$(MKDIR) $(APP_BUNDLE)/Contents/MacOS
+$(APP_BIN): $(SRC_DIR)/m1ddc_gui.c $(LIB).a $(LIB).h $(SRC_DIR)/AppIcon.icns Makefile
+	@$(MKDIR) $(APP_BUNDLE)/Contents/MacOS $(APP_RES)
+	@cp $(SRC_DIR)/AppIcon.icns $(APP_ICON)
 	@$(CC) $(APP_CFLAGS) $< $(LIB_DIR)/$(LIB).a $(GUI_LDLIBS) -o $@
 	@printf '<?xml version="1.0" encoding="UTF-8"?>\n\
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n\
@@ -114,6 +118,8 @@ $(APP_BIN): $(SRC_DIR)/m1ddc_gui.c $(LIB).a $(LIB).h Makefile
 	<string>m1ddc GUI</string>\n\
 	<key>CFBundleExecutable</key>\n\
 	<string>$(APP_NAME)</string>\n\
+	<key>CFBundleIconFile</key>\n\
+	<string>AppIcon</string>\n\
 	<key>CFBundleIdentifier</key>\n\
 	<string>com.anmolbyte.m1ddc-wrapper</string>\n\
 	<key>CFBundleInfoDictionaryVersion</key>\n\
@@ -134,6 +140,8 @@ $(APP_BIN): $(SRC_DIR)/m1ddc_gui.c $(LIB).a $(LIB).h Makefile
 	<true/>\n\
 </dict>\n\
 </plist>\n' > $(APP_PLIST)
+	@codesign --force --sign - $(APP_BUNDLE) 2>/dev/null || true
+	@touch $(APP_BUNDLE)
 	@printf "Created app bundle \"$(APP_BUNDLE)\"\n"
 
 # -- RULES
