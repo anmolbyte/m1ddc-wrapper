@@ -28,7 +28,7 @@ jobs:
           mkdir -p dmg_stage
           ditto m1ddc-gui.app dmg_stage/m1ddc-gui.app
           ln -s /Applications dmg_stage/Applications
-          hdiutil create -volname "m1ddc GUI" -srcfolder dmg_stage -ov -format UDZO m1ddc-gui-macos-arm64.dmg
+          hdiutil create -volname "m1ddc Wrapper" -srcfolder dmg_stage -ov -format UDZO m1ddc-gui-macos-arm64.dmg
           rm -rf dmg_stage
           zip -j m1ddc-cli-macos-arm64.zip m1ddc
 

@@ -115,7 +115,7 @@ $(APP_BIN): $(SRC_DIR)/m1ddc_gui.c $(LIB).a $(LIB).h $(SRC_DIR)/AppIcon.icns Mak
 	<key>CFBundleDevelopmentRegion</key>\n\
 	<string>en</string>\n\
 	<key>CFBundleDisplayName</key>\n\
-	<string>m1ddc GUI</string>\n\
+	<string>m1ddc Wrapper</string>\n\
 	<key>CFBundleExecutable</key>\n\
 	<string>$(APP_NAME)</string>\n\
 	<key>CFBundleIconFile</key>\n\

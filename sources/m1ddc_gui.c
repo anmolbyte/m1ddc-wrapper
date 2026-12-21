@@ -52,7 +52,7 @@ typedef struct objc_object NSString;
  * SECTION 1: Constants, Types, and Low-Level Pure-C ObjC Runtime Helpers
  * ============================================================================ */
 
-#define APP_NAME            "m1ddc GUI"
+#define APP_NAME            "m1ddc Wrapper"
 #define APP_BUNDLE_ID       "com.anmolbyte.m1ddc-wrapper"
 #define APP_VERSION         "1.0.0"
 #define IPC_PORT_NAME       "com.anmolbyte.m1ddc-wrapper.ipc"
@@ -1613,7 +1613,7 @@ static bool settings_import_from_file(const char *src_path, AppSettings *out_s, 
     }
     if (!settings_parse_json(root, out_s, true)) {
         json_free(root);
-        copy_str(err, err_cap, "Not a valid m1ddc GUI preferences file.");
+        copy_str(err, err_cap, "Not a valid m1ddc Wrapper preferences file.");
         return false;
     }
     json_free(root);
@@ -4577,6 +4577,11 @@ static void hotkeys_cleanup(void) {
 #define TAG_CG_GAMMA_BASE       38400
 #define TAG_CG_INV_BASE         38500
 #define TAG_CG_DEL_BASE         38600
+#define TAG_CG_EDIT_BASE        38700
+#define TAG_CG_SL_R_BASE        38800
+#define TAG_CG_SL_G_BASE        38850
+#define TAG_CG_SL_B_BASE        38900
+#define TAG_CG_SL_GAMMA_BASE    38950
 #define TAG_CLICK_PRESET_LEFT   505
 #define TAG_CLICK_PRESET_RIGHT  506
 
@@ -4634,6 +4639,11 @@ static int           g_uiSchedCount = 0;
 static UiSchedCard  *g_uiMenuSliders = NULL;
 static int           g_uiMenuSliderCount = 0;
 static char          g_uiCustomGammaIds[MAX_CUSTOM_GAMMA_FILTERS][64];
+static id            g_uiCustomGammaPreviews[MAX_CUSTOM_GAMMA_FILTERS];
+static id            g_uiCustomGammaNameBoxes[MAX_CUSTOM_GAMMA_FILTERS];
+static id            g_uiCustomGammaNameFields[MAX_CUSTOM_GAMMA_FILTERS];
+static id            g_uiCustomGammaValLabels[MAX_CUSTOM_GAMMA_FILTERS][4];
+static char          g_expandedCustomGammaId[64] = "";
 static int           g_uiCustomGammaCount = 0;
 static char          g_uiClickPresetIds[MAX_APP_PRESETS][64];
 static int           g_uiClickPresetCount = 0;
@@ -4683,6 +4693,174 @@ static void rebuild_settings_page(bool reset_scroll);
 static void settings_ui_show(void);
 static void update_card_status_lbl(const UiRuleCard *c);
 static void update_tray_pill_icon(bool force_tooltip);
+
+static void cg_preview_apply_lut_pixel(const CGGammaValue *r, const CGGammaValue *g, const CGGammaValue *b,
+                                       uint8_t *px) {
+    px[0] = (uint8_t)(r[px[0]] * 255.0f + 0.5f);
+    px[1] = (uint8_t)(g[px[1]] * 255.0f + 0.5f);
+    px[2] = (uint8_t)(b[px[2]] * 255.0f + 0.5f);
+}
+
+static void gamma_preview_draw_imp(id self, SEL _cmd, CGRect dirty) {
+    (void)_cmd; (void)dirty;
+    int idx = -1;
+    for (int p = 0; p < g_uiCustomGammaCount; p++) {
+        if (g_uiCustomGammaPreviews[p] == self) { idx = p; break; }
+    }
+    if (idx < 0) return;
+
+    CustomGammaFilter f;
+    memset(&f, 0, sizeof(f));
+    f.red_pct = 100; f.green_pct = 100; f.blue_pct = 100; f.gamma_x100 = 100;
+    settings_lock();
+    for (int i = 0; i < g_appSettings.custom_gamma_count; i++) {
+        if (strcmp(g_appSettings.custom_gammas[i].id, g_uiCustomGammaIds[idx]) == 0) {
+            f = g_appSettings.custom_gammas[i];
+            break;
+        }
+    }
+    settings_unlock();
+
+    CGGammaValue rl[256], gl[256], bl[256];
+    float rs = (float)f.red_pct / 100.0f;
+    float gs = (float)f.green_pct / 100.0f;
+    float bs = (float)f.blue_pct / 100.0f;
+    float gv = (float)(f.gamma_x100 > 0 ? f.gamma_x100 : 100) / 100.0f;
+    for (int i = 0; i < 256; i++) {
+        float x = (float)i / 255.0f;
+        float y = f.invert ? (1.0f - powf(x, gv)) : powf(x, gv);
+        rl[i] = y * rs;
+        gl[i] = y * gs;
+        bl[i] = y * bs;
+    }
+
+    CGRect bounds = rmsg0(self, "bounds");
+    int bw = (int)bounds.size.width;
+    int bh = (int)bounds.size.height;
+    if (bw < 60 || bh < 16) return;
+
+    /* Render 1x/logical demo (left: rainbow lines + gray ramp, right: black text on white) */
+    size_t stride = (size_t)bw * 4;
+    uint8_t *buf = (uint8_t *)calloc((size_t)bh, stride);
+    if (!buf) return;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef bmp = CGBitmapContextCreate(buf, (size_t)bw, (size_t)bh, 8, stride, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    if (!bmp) { CGColorSpaceRelease(cs); free(buf); return; }
+
+    int splitX = (int)(bw * 0.54);
+    int gap = 6;
+
+    /* Right half: black text on white background */
+    CGContextSetRGBFillColor(bmp, 1.0, 1.0, 1.0, 1.0);
+    CGContextFillRect(bmp, CGRectMake(splitX + gap, 0, bw - (splitX + gap), bh));
+    id nsCtx = ((id (*)(id, SEL, CGContextRef, BOOL))(void *)objc_msgSend)(
+        C("NSGraphicsContext"), S("graphicsContextWithCGContext:flipped:"), bmp, NO);
+    if (nsCtx) {
+        id prevCtx = msg0(C("NSGraphicsContext"), "currentContext");
+        vmsg1_id(C("NSGraphicsContext"), "setCurrentContext:", nsCtx);
+        id font = ((id (*)(id, SEL, double, double))(void *)objc_msgSend)(
+            C("NSFont"), S("systemFontOfSize:weight:"), 12.5, AK_FONT_SEMIBOLD);
+        id pstyle = msg0(msg0(C("NSMutableParagraphStyle"), "alloc"), "init");
+        vmsg1_int(pstyle, "setAlignment:", AK_AlignCenter);
+        id attrs = msg0(C("NSMutableDictionary"), "dictionary");
+        ((void (*)(id, SEL, id, id))(void *)objc_msgSend)(attrs, S("setObject:forKey:"), font, ns_str("NSFont"));
+        ((void (*)(id, SEL, id, id))(void *)objc_msgSend)(attrs, S("setObject:forKey:"), msg0(C("NSColor"), "blackColor"), ns_str("NSColor"));
+        ((void (*)(id, SEL, id, id))(void *)objc_msgSend)(attrs, S("setObject:forKey:"), pstyle, ns_str("NSParagraphStyle"));
+        vmsg0(pstyle, "release");
+        CGRect tr = CGRectMake(splitX + gap + 2, (bh - 16.0) * 0.5, bw - (splitX + gap) - 4, 16.0);
+        ((void (*)(id, SEL, CGRect, id))(void *)objc_msgSend)(ns_str("Aa Bb 123 — Demo Text"), S("drawInRect:withAttributes:"), tr, attrs);
+        vmsg1_id(C("NSGraphicsContext"), "setCurrentContext:", prevCtx);
+    }
+
+    /* Left half: rainbow stripes (top 70%) + grayscale ramp (bottom 30%) */
+    static const uint8_t rainbow[7][3] = {
+        { 255,  45,  45 }, { 255, 145,   0 }, { 255, 225,   0 },
+        {  30, 215,  70 }, {   0, 210, 235 }, {  45, 115, 255 }, { 195,  60, 255 }
+    };
+    int rampH = (int)(bh * 0.30);
+    for (int y = 0; y < bh; y++) {
+        for (int x = 0; x < splitX; x++) {
+            uint8_t *px = buf + (size_t)y * stride + (size_t)x * 4;
+            if (y < rampH) {
+                uint8_t gval = (uint8_t)((x * 255) / (splitX > 1 ? splitX - 1 : 1));
+                px[0] = gval; px[1] = gval; px[2] = gval; px[3] = 255;
+            } else {
+                int band = (x * 7) / (splitX > 0 ? splitX : 1);
+                if (band > 6) band = 6;
+                px[0] = rainbow[band][0];
+                px[1] = rainbow[band][1];
+                px[2] = rainbow[band][2];
+                px[3] = 255;
+            }
+        }
+    }
+
+    /* Apply the exact gamma LUT to every pixel (skip the gap column) */
+    for (int y = 0; y < bh; y++) {
+        for (int x = 0; x < bw; x++) {
+            if (x >= splitX && x < splitX + gap) continue;
+            uint8_t *px = buf + (size_t)y * stride + (size_t)x * 4;
+            cg_preview_apply_lut_pixel(rl, gl, bl, px);
+        }
+    }
+
+    CGImageRef cgImg = CGBitmapContextCreateImage(bmp);
+    CGContextRelease(bmp);
+    CGColorSpaceRelease(cs);
+    free(buf);
+    if (!cgImg) return;
+
+    id cur = msg0(C("NSGraphicsContext"), "currentContext");
+    CGContextRef outCtx = cur ? ((CGContextRef (*)(id, SEL))(void *)objc_msgSend)(cur, S("CGContext")) : NULL;
+    if (outCtx) {
+        CGContextSaveGState(outCtx);
+        id clip = ((id (*)(id, SEL, CGRect, double, double))(void *)objc_msgSend)(
+            C("NSBezierPath"), S("bezierPathWithRoundedRect:xRadius:yRadius:"), bounds, 4.0, 4.0);
+        vmsg0(clip, "addClip");
+        CGContextDrawImage(outCtx, bounds, cgImg);
+        CGContextRestoreGState(outCtx);
+    }
+    CGImageRelease(cgImg);
+}
+
+static void apply_cg_name_vector_colors(int idx) {
+    if (idx < 0 || idx >= g_uiCustomGammaCount) return;
+    CustomGammaFilter f;
+    memset(&f, 0, sizeof(f));
+    f.red_pct = 100; f.green_pct = 100; f.blue_pct = 100; f.gamma_x100 = 100;
+    settings_lock();
+    for (int i = 0; i < g_appSettings.custom_gamma_count; i++) {
+        if (strcmp(g_appSettings.custom_gammas[i].id, g_uiCustomGammaIds[idx]) == 0) {
+            f = g_appSettings.custom_gammas[i];
+            break;
+        }
+    }
+    settings_unlock();
+
+    float rs = (float)f.red_pct / 100.0f;
+    float gs = (float)f.green_pct / 100.0f;
+    float bs = (float)f.blue_pct / 100.0f;
+    float fgY = f.invert ? 1.0f : 0.0f;
+    float bgY = f.invert ? 0.0f : 1.0f;
+    id fgCol = ((id (*)(id, SEL, double, double, double, double))(void *)objc_msgSend)(
+        C("NSColor"), S("colorWithSRGBRed:green:blue:alpha:"),
+        (double)(fgY * rs), (double)(fgY * gs), (double)(fgY * bs), 1.0);
+    id bgCol = ((id (*)(id, SEL, double, double, double, double))(void *)objc_msgSend)(
+        C("NSColor"), S("colorWithSRGBRed:green:blue:alpha:"),
+        (double)(bgY * rs), (double)(bgY * gs), (double)(bgY * bs), 1.0);
+    if (g_uiCustomGammaNameBoxes[idx]) vmsg1_id(g_uiCustomGammaNameBoxes[idx], "setFillColor:", bgCol);
+    if (g_uiCustomGammaNameFields[idx]) vmsg1_id(g_uiCustomGammaNameFields[idx], "setTextColor:", fgCol);
+}
+
+static void refresh_custom_gamma_preview(int idx) {
+    if (idx >= 0 && idx < g_uiCustomGammaCount) {
+        apply_cg_name_vector_colors(idx);
+        if (g_uiCustomGammaPreviews[idx]) {
+            vmsg1_bool(g_uiCustomGammaPreviews[idx], "setNeedsDisplay:", YES);
+        }
+    }
+}
 
 /* HotkeyRecorderView ivar helpers */
 static ptrdiff_t g_hkBoxIvarOffset = -1;
@@ -5148,6 +5326,10 @@ static void clear_doc_view_children(void) {
     g_uiTriggerCount = 0;
     g_uiMenuSliderCount = 0;
     g_uiCustomGammaCount = 0;
+    memset(g_uiCustomGammaPreviews, 0, sizeof(g_uiCustomGammaPreviews));
+    memset(g_uiCustomGammaNameBoxes, 0, sizeof(g_uiCustomGammaNameBoxes));
+    memset(g_uiCustomGammaNameFields, 0, sizeof(g_uiCustomGammaNameFields));
+    memset(g_uiCustomGammaValLabels, 0, sizeof(g_uiCustomGammaValLabels));
     g_uiClickPresetCount = 0;
     g_genLoginChk = nil;
     g_genWaitField = nil;
@@ -5901,8 +6083,10 @@ static void rebuild_sliders_filters_page(double pageW, double *outH) {
         for (int i = 0; i < snap.custom_gamma_count && i < MAX_CUSTOM_GAMMA_FILTERS; i++) {
             const CustomGammaFilter *f = &snap.custom_gammas[i];
             copy_str(g_uiCustomGammaIds[g_uiCustomGammaCount++], 64, f->id);
+            bool expanded = (g_expandedCustomGammaId[0] && strcmp(g_expandedCustomGammaId, f->id) == 0);
+            double cardH = expanded ? 192.0 : 42.0;
 
-            id card = msg1_rect(msg0(C("NSBox"), "alloc"), "initWithFrame:", CGRectMake(padX, y, colW, 44));
+            id card = msg1_rect(msg0(C("NSBox"), "alloc"), "initWithFrame:", CGRectMake(padX, y, colW, cardH));
             vmsg1_uint(card, "setBoxType:", AK_BoxCustom);
             vmsg1_uint(card, "setTitlePosition:", AK_NoTitle);
             vmsg1_dbl(card, "setCornerRadius:", 8.0);
@@ -5911,42 +6095,96 @@ static void rebuild_sliders_filters_page(double pageW, double *outH) {
             vmsg1_id(card, "setFillColor:", msg0(C("NSColor"), "controlBackgroundColor"));
             vmsg1_uint(card, "setAutoresizingMask:", AK_ViewWidthSizable);
 
-            id nf = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(10, 11, 130, 22));
-            vmsg1_bool(nf, "setEditable:", YES); vmsg1_bool(nf, "setBezeled:", YES); vmsg1_bool(nf, "setDrawsBackground:", YES);
+            /* Header row: vector-colored NSBox + transparent centered NSTextField */
+            id nb = msg1_rect(msg0(C("NSBox"), "alloc"), "initWithFrame:", CGRectMake(10, 8, 165, 26));
+            vmsg1_uint(nb, "setBoxType:", AK_BoxCustom);
+            vmsg1_uint(nb, "setTitlePosition:", AK_NoTitle);
+            vmsg1_dbl(nb, "setCornerRadius:", 5.0);
+            vmsg1_dbl(nb, "setBorderWidth:", 1.0);
+            vmsg1_id(nb, "setBorderColor:", msg0(C("NSColor"), "separatorColor"));
+            ((void (*)(id, SEL, CGSize))(void *)objc_msgSend)(nb, S("setContentViewMargins:"), CGSizeMake(0.0, 0.0));
+            id nf = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(8, 4, 149, 18));
+            vmsg1_bool(nf, "setEditable:", YES); vmsg1_bool(nf, "setBezeled:", NO); vmsg1_bool(nf, "setDrawsBackground:", NO);
+            vmsg1_uint(nf, "setFocusRingType:", AK_FocusRingNone);
+            vmsg1_int(nf, "setAlignment:", AK_AlignCenter);
             vmsg1_id(nf, "setStringValue:", ns_str(f->name));
+            id nFont = ((id (*)(id, SEL, double, double))(void *)objc_msgSend)(
+                C("NSFont"), S("systemFontOfSize:weight:"), 12.0, AK_FONT_SEMIBOLD);
+            vmsg1_id(nf, "setFont:", nFont);
             vmsg1_int(nf, "setTag:", TAG_CG_NAME_BASE + i);
             vmsg1_id(nf, "setDelegate:", g_uiTarget);
-            vmsg1_id(card, "addSubview:", nf); vmsg0(nf, "release");
+            g_uiCustomGammaNameBoxes[i] = nb;
+            g_uiCustomGammaNameFields[i] = nf;
+            apply_cg_name_vector_colors(i);
+            vmsg1_id(nb, "addSubview:", nf); vmsg0(nf, "release");
+            vmsg1_id(card, "addSubview:", nb); vmsg0(nb, "release");
 
-            const char *lbls[] = { "R:", "G:", "B:", "γ%:" };
-            const int vals[] = { f->red_pct, f->green_pct, f->blue_pct, f->gamma_x100 };
-            const long tags[] = { TAG_CG_R_BASE + i, TAG_CG_G_BASE + i, TAG_CG_B_BASE + i, TAG_CG_GAMMA_BASE + i };
-            double x = 148.0;
-            for (int k = 0; k < 4; k++) {
-                id l = make_label(lbls[k], CGRectMake(x, 14, (k == 3) ? 24 : 16, 16), 11.0, AK_FONT_REGULAR,
-                                  msg0(C("NSColor"), "secondaryLabelColor"));
-                vmsg1_id(card, "addSubview:", l); vmsg0(l, "release");
-                x += (k == 3) ? 24.0 : 16.0;
-                char vb[16]; snprintf(vb, sizeof(vb), "%d", vals[k]);
-                id vf = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(x, 11, 40, 22));
-                vmsg1_bool(vf, "setEditable:", YES); vmsg1_bool(vf, "setBezeled:", YES); vmsg1_bool(vf, "setDrawsBackground:", YES);
-                vmsg1_id(vf, "setStringValue:", ns_str(vb));
-                vmsg1_int(vf, "setAlignment:", AK_AlignRight);
-                vmsg1_int(vf, "setTag:", tags[k]);
-                vmsg1_id(vf, "setDelegate:", g_uiTarget);
-                vmsg1_id(card, "addSubview:", vf); vmsg0(vf, "release");
-                x += 48.0;
+            if (!expanded) {
+                char sum[96];
+                snprintf(sum, sizeof(sum), "R%d%%  G%d%%  B%d%%  γ%d%%%s",
+                         f->red_pct, f->green_pct, f->blue_pct, f->gamma_x100,
+                         f->invert ? "  (Invert)" : "");
+                id sumL = make_label(sum, CGRectMake(186, 13, colW - 340, 16), 11.5, AK_FONT_REGULAR,
+                                     msg0(C("NSColor"), "secondaryLabelColor"));
+                vmsg1_id(card, "addSubview:", sumL); vmsg0(sumL, "release");
+            } else {
+                id inv = make_checkbox("Invert", CGRectMake(186, 11, 64, 20), TAG_CG_INV_BASE + i, f->invert, "onCustomGammaInvert:");
+                vmsg1_id(card, "addSubview:", inv); vmsg0(inv, "release");
             }
 
-            id inv = make_checkbox("Invert", CGRectMake(x, 12, 62, 20), TAG_CG_INV_BASE + i, f->invert, "onCustomGammaInvert:");
-            vmsg1_id(card, "addSubview:", inv); vmsg0(inv, "release");
+            id edB = make_button(expanded ? "Done" : "Edit", CGRectMake(colW - 142, 9, 60, 24),
+                                 TAG_CG_EDIT_BASE + i, "onCustomGammaEdit:");
+            vmsg1_uint(edB, "setAutoresizingMask:", AK_ViewMinXMargin);
+            vmsg1_id(card, "addSubview:", edB); vmsg0(edB, "release");
 
-            id delB = make_button("Delete", CGRectMake(colW - 76, 10, 66, 24), TAG_CG_DEL_BASE + i, "onDeleteCustomGamma:");
+            id delB = make_button("Delete", CGRectMake(colW - 76, 9, 66, 24), TAG_CG_DEL_BASE + i, "onDeleteCustomGamma:");
             vmsg1_uint(delB, "setAutoresizingMask:", AK_ViewMinXMargin);
             vmsg1_id(card, "addSubview:", delB); vmsg0(delB, "release");
 
+            if (expanded) {
+                static const char *const chNames[4] = { "Red", "Green", "Blue", "Gamma" };
+                const int chVals[4] = { f->red_pct, f->green_pct, f->blue_pct, f->gamma_x100 };
+                const double chMin[4] = { 0.0, 0.0, 0.0, 50.0 };
+                const double chMax[4] = { 100.0, 100.0, 100.0, 300.0 };
+                const long chTags[4] = {
+                    TAG_CG_SL_R_BASE + i, TAG_CG_SL_G_BASE + i,
+                    TAG_CG_SL_B_BASE + i, TAG_CG_SL_GAMMA_BASE + i
+                };
+                for (int c = 0; c < 4; c++) {
+                    double ry = 40.0 + (double)c * 26.0;
+                    id cl = make_label(chNames[c], CGRectMake(12, ry + 2, 48, 16), 11.5, AK_FONT_MEDIUM,
+                                       msg0(C("NSColor"), "labelColor"));
+                    vmsg1_id(card, "addSubview:", cl); vmsg0(cl, "release");
+
+                    id sl = msg1_rect(msg0(C("NSSlider"), "alloc"), "initWithFrame:", CGRectMake(64, ry, colW - 126, 20));
+                    vmsg1_dbl(sl, "setMinValue:", chMin[c]);
+                    vmsg1_dbl(sl, "setMaxValue:", chMax[c]);
+                    vmsg1_int(sl, "setIntegerValue:", chVals[c]);
+                    vmsg1_bool(sl, "setContinuous:", YES);
+                    vmsg1_int(sl, "setTag:", chTags[c]);
+                    vmsg1_id(sl, "setTarget:", g_uiTarget);
+                    vmsg1_sel(sl, "setAction:", S("onCustomGammaSlider:"));
+                    vmsg1_uint(sl, "setAutoresizingMask:", AK_ViewWidthSizable);
+                    vmsg1_id(card, "addSubview:", sl); vmsg0(sl, "release");
+
+                    char vb[16]; snprintf(vb, sizeof(vb), "%d%%", chVals[c]);
+                    id vl = make_label(vb, CGRectMake(colW - 56, ry + 2, 44, 16), 11.5, AK_FONT_MEDIUM,
+                                       msg0(C("NSColor"), "secondaryLabelColor"));
+                    vmsg1_int(vl, "setAlignment:", AK_AlignRight);
+                    vmsg1_uint(vl, "setAutoresizingMask:", AK_ViewMinXMargin);
+                    g_uiCustomGammaValLabels[i][c] = vl;
+                    vmsg1_id(card, "addSubview:", vl); vmsg0(vl, "release");
+                }
+
+                Class pvCls = objc_getClass("M1DdcGammaPreviewView");
+                id pv = msg1_rect(msg0((id)pvCls, "alloc"), "initWithFrame:", CGRectMake(10, 150, colW - 20, 32));
+                vmsg1_uint(pv, "setAutoresizingMask:", AK_ViewWidthSizable);
+                g_uiCustomGammaPreviews[i] = pv;
+                vmsg1_id(card, "addSubview:", pv); vmsg0(pv, "release");
+            }
+
             vmsg1_id(g_docView, "addSubview:", card); vmsg0(card, "release");
-            y += 50.0;
+            y += cardH + 6.0;
         }
     }
 
@@ -6306,7 +6544,7 @@ static void rebuild_general_page(double pageW, double *outH) {
     y += 28.0;
 
     bool login = snap.start_on_login || startup_is_enabled();
-    g_genLoginChk = make_checkbox("Launch m1ddc GUI quietly at login (menu bar only)",
+    g_genLoginChk = make_checkbox("Launch m1ddc Wrapper quietly at login (menu bar only)",
                                   CGRectMake(padX, y, colW, 22), 201, login, "onLoginChkChanged:");
     vmsg1_id(g_docView, "addSubview:", g_genLoginChk);
     vmsg0(g_genLoginChk, "release");
@@ -6364,7 +6602,7 @@ static void rebuild_general_page(double pageW, double *outH) {
                          TAG_CLICK_PRESET_RIGHT, snap.right_click_preset_id, &snap);
     y += 32.0;
 
-    id hint = make_label("Open m1ddc GUI from Applications/Spotlight anytime to reopen Settings if both clicks are customized.",
+    id hint = make_label("Open m1ddc Wrapper from Applications/Spotlight anytime to reopen Settings if both clicks are customized.",
                          CGRectMake(padX, y, colW, 18), 11.5, AK_FONT_REGULAR,
                          msg0(C("NSColor"), "secondaryLabelColor"));
     vmsg1_id(g_docView, "addSubview:", hint);
@@ -6609,7 +6847,7 @@ static void rebuild_status_menu(id menu) {
 
     vmsg1_id(menu, "addItem:", msg0(C("NSMenuItem"), "separatorItem"));
 
-    id qIt = make_menu_item("Quit m1ddc GUI", "terminate:", "q");
+    id qIt = make_menu_item("Quit m1ddc Wrapper", "terminate:", "q");
     vmsg1_id(menu, "addItem:", qIt);
     vmsg0(qIt, "release");
 }
@@ -6857,10 +7095,55 @@ static void imp_on_add_custom_gamma(id self, SEL _cmd, id sender) {
         generate_rule_id(f->id, sizeof(f->id));
         snprintf(f->name, sizeof(f->name), "Custom %d", g_appSettings.custom_gamma_count);
         f->red_pct = 100; f->green_pct = 75; f->blue_pct = 50; f->gamma_x100 = 100; f->invert = false;
+        copy_str(g_expandedCustomGammaId, sizeof(g_expandedCustomGammaId), f->id);
     }
     settings_unlock();
     settings_save_locked(&g_appSettings);
     rebuild_settings_page(false);
+}
+
+static void imp_on_cg_edit_toggle(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    int idx = (int)(imsg0(sender, "tag") - TAG_CG_EDIT_BASE);
+    if (idx < 0 || idx >= g_uiCustomGammaCount) return;
+    if (strcmp(g_expandedCustomGammaId, g_uiCustomGammaIds[idx]) == 0) {
+        g_expandedCustomGammaId[0] = '\0';
+        settings_save_locked(&g_appSettings);
+    } else {
+        copy_str(g_expandedCustomGammaId, sizeof(g_expandedCustomGammaId), g_uiCustomGammaIds[idx]);
+    }
+    rebuild_settings_page(false);
+}
+
+static void imp_on_cg_rgb_slider(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    long tag = imsg0(sender, "tag");
+    int ch = (tag >= TAG_CG_SL_GAMMA_BASE) ? 3 :
+             (tag >= TAG_CG_SL_B_BASE) ? 2 :
+             (tag >= TAG_CG_SL_G_BASE) ? 1 : 0;
+    long base = (ch == 3) ? TAG_CG_SL_GAMMA_BASE :
+                (ch == 2) ? TAG_CG_SL_B_BASE :
+                (ch == 1) ? TAG_CG_SL_G_BASE : TAG_CG_SL_R_BASE;
+    int idx = (int)(tag - base);
+    if (idx < 0 || idx >= g_uiCustomGammaCount) return;
+    int v = (int)imsg0(sender, "integerValue");
+    if (ch == 3) { if (v < 50) v = 50; if (v > 300) v = 300; }
+    else { if (v < 0) v = 0; if (v > 100) v = 100; }
+    settings_lock();
+    int cIdx = find_cg_idx_locked(g_uiCustomGammaIds[idx]);
+    if (cIdx >= 0) {
+        if (ch == 0) g_appSettings.custom_gammas[cIdx].red_pct = v;
+        else if (ch == 1) g_appSettings.custom_gammas[cIdx].green_pct = v;
+        else if (ch == 2) g_appSettings.custom_gammas[cIdx].blue_pct = v;
+        else g_appSettings.custom_gammas[cIdx].gamma_x100 = v;
+    }
+    settings_unlock();
+    if (g_uiCustomGammaValLabels[idx][ch]) {
+        char vb[16]; snprintf(vb, sizeof(vb), "%d%%", v);
+        vmsg1_id(g_uiCustomGammaValLabels[idx][ch], "setStringValue:", ns_str(vb));
+    }
+    refresh_custom_gamma_preview(idx);
+    gamma_reapply_all_monitors();
 }
 
 static void imp_on_cg_invert(id self, SEL _cmd, id sender) {
@@ -6873,6 +7156,7 @@ static void imp_on_cg_invert(id self, SEL _cmd, id sender) {
     if (cIdx >= 0) g_appSettings.custom_gammas[cIdx].invert = on;
     settings_unlock();
     settings_save_locked(&g_appSettings);
+    refresh_custom_gamma_preview(idx);
     gamma_reapply_all_monitors();
 }
 
@@ -7643,6 +7927,29 @@ static void imp_text_did_change(id self, SEL _cmd, id note) {
             }
             settings_unlock();
         }
+    } else if (tag >= TAG_CG_R_BASE && tag < TAG_CG_GAMMA_BASE + MAX_CUSTOM_GAMMA_FILTERS) {
+        int base = (tag >= TAG_CG_GAMMA_BASE) ? TAG_CG_GAMMA_BASE :
+                   (tag >= TAG_CG_B_BASE) ? TAG_CG_B_BASE :
+                   (tag >= TAG_CG_G_BASE) ? TAG_CG_G_BASE : TAG_CG_R_BASE;
+        int idx = (int)(tag - base);
+        if (idx >= 0 && idx < g_uiCustomGammaCount) {
+            const char *txt = ns_utf8(msg0(tf, "stringValue"));
+            if (!txt || !*txt) return;
+            int v = atoi(txt);
+            if (base == TAG_CG_GAMMA_BASE) { if (v < 50) v = 50; if (v > 300) v = 300; }
+            else { if (v < 0) v = 0; if (v > 100) v = 100; }
+            settings_lock();
+            int cIdx = find_cg_idx_locked(g_uiCustomGammaIds[idx]);
+            if (cIdx >= 0) {
+                CustomGammaFilter *f = &g_appSettings.custom_gammas[cIdx];
+                if (base == TAG_CG_R_BASE) f->red_pct = v;
+                else if (base == TAG_CG_G_BASE) f->green_pct = v;
+                else if (base == TAG_CG_B_BASE) f->blue_pct = v;
+                else f->gamma_x100 = v;
+            }
+            settings_unlock();
+            refresh_custom_gamma_preview(idx);
+        }
     }
 }
 
@@ -7757,6 +8064,7 @@ static void imp_text_did_end(id self, SEL _cmd, id note) {
             if (cIdx >= 0 && txt && *txt) copy_str(g_appSettings.custom_gammas[cIdx].name, 48, txt);
             settings_unlock();
             settings_save_locked(&g_appSettings);
+            refresh_custom_gamma_preview(idx);
         }
     } else if (tag >= TAG_CG_R_BASE && tag < TAG_CG_GAMMA_BASE + MAX_CUSTOM_GAMMA_FILTERS) {
         int base = (tag >= TAG_CG_GAMMA_BASE) ? TAG_CG_GAMMA_BASE :
@@ -7780,6 +8088,7 @@ static void imp_text_did_end(id self, SEL _cmd, id note) {
             char buf[16]; snprintf(buf, sizeof(buf), "%d", v);
             vmsg1_id(tf, "setStringValue:", ns_str(buf));
             settings_save_locked(&g_appSettings);
+            refresh_custom_gamma_preview(idx);
             gamma_reapply_all_monitors();
         }
     } else if (tag >= TAG_PR_NAME_BASE && tag < TAG_PR_NAME_BASE + MAX_APP_PRESETS) {
@@ -8405,7 +8714,7 @@ static void update_tray_pill_icon(bool force_tooltip) {
 
     if (imageChanged || force_tooltip) {
         if (connCount == 0) {
-            vmsg1_id(btn, "setToolTip:", ns_str("m1ddc GUI — No displays detected"));
+            vmsg1_id(btn, "setToolTip:", ns_str("m1ddc Wrapper — No displays detected"));
         } else {
             char tip[2048];
             size_t pos = 0;
@@ -8437,7 +8746,7 @@ static void setup_app_menus(id app) {
         ns_str("Close Window"), S("performClose:"), ns_str("w"));
     id quitIt = ((id (*)(id, SEL, id, SEL, id))(void *)objc_msgSend)(
         msg0(C("NSMenuItem"), "alloc"), S("initWithTitle:action:keyEquivalent:"),
-        ns_str("Quit m1ddc GUI"), S("terminate:"), ns_str("q"));
+        ns_str("Quit m1ddc Wrapper"), S("terminate:"), ns_str("q"));
     vmsg1_id(appSub, "addItem:", closeIt);
     vmsg1_id(appSub, "addItem:", quitIt);
     vmsg1_id(appItem, "setSubmenu:", appSub);
@@ -8475,6 +8784,10 @@ static void register_objc_classes(void) {
     class_addMethod(flCls, S("isFlipped"), (IMP)flipped_yes_imp, "c@:");
     objc_registerClassPair(flCls);
 
+    Class pvCls = objc_allocateClassPair((Class)C("NSView"), "M1DdcGammaPreviewView", 0);
+    class_addMethod(pvCls, S("drawRect:"), (IMP)gamma_preview_draw_imp, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
+    objc_registerClassPair(pvCls);
+
     Class hkCls = objc_allocateClassPair((Class)C("NSView"), "M1DdcHotkeyView", 0);
     class_addIvar(hkCls, "hkState", sizeof(void *), 3, "^v");
     class_addMethod(hkCls, S("acceptsFirstResponder"), (IMP)hkbox_accepts_first_imp, "c@:");
@@ -8510,6 +8823,8 @@ static void register_objc_classes(void) {
     class_addMethod(delCls, S("onDeleteMenuSlider:"), (IMP)imp_on_msl_delete, "v@:@");
     class_addMethod(delCls, S("onAddCustomGammaClicked:"), (IMP)imp_on_add_custom_gamma, "v@:@");
     class_addMethod(delCls, S("onCustomGammaInvert:"), (IMP)imp_on_cg_invert, "v@:@");
+    class_addMethod(delCls, S("onCustomGammaEdit:"), (IMP)imp_on_cg_edit_toggle, "v@:@");
+    class_addMethod(delCls, S("onCustomGammaSlider:"), (IMP)imp_on_cg_rgb_slider, "v@:@");
     class_addMethod(delCls, S("onDeleteCustomGamma:"), (IMP)imp_on_cg_delete, "v@:@");
     class_addMethod(delCls, S("onTabChanged:"), (IMP)imp_on_tab_changed, "v@:@");
     class_addMethod(delCls, S("onRemoveOfflineMonitor:"), (IMP)imp_on_remove_offline, "v@:@");
