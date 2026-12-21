@@ -201,6 +201,8 @@ typedef struct {
     bool uses_display_services;
     bool is_inactive_input;
     bool has_ddc_read;
+    bool ddc_unavailable;
+    char ddc_error[128];
     char device_name[128];
     char model_name[128];
     char nickname[64];
@@ -220,6 +222,8 @@ typedef struct {
     bool is_internal;
     bool is_connected;
     bool is_inactive_input;
+    bool ddc_unavailable;
+    char ddc_error[128];
     int current_brightness;
     char last_seen[64];
 } KnownMonitorView;
@@ -1646,7 +1650,7 @@ static bool reacquire_ddc_transport_locked(int mon_idx, const MonitorInfo *snap,
         g_monitors[mon_idx].ddc = fresh;
         *out_ddc = fresh;
         pthread_mutex_unlock(&g_cs);
-        CFRelease(fresh.service);
+        /* g_monitors[mon_idx].ddc owns the CFRetain above; *out_ddc owns the original +1 from Create. */
         return true;
     }
     pthread_mutex_unlock(&g_cs);
@@ -1669,6 +1673,7 @@ static bool ddc_read_vcp_pct_locked(int mon_idx, DDCTransport *io_ddc, const Mon
 
     DDCTransport fresh;
     if (reacquire_ddc_transport_locked(mon_idx, snap, gen, &fresh)) {
+        if (io_ddc->service != NULL) CFRelease(io_ddc->service);
         *io_ddc = fresh;
         if (m1ddc_read_vcp_raw(*io_ddc, vcp_code, DDC_READ_ATTEMPTS, &cur, &vmax, &unsup) && vmax > 0) {
             *out_pct = ddc_scale_from_raw((uint32_t)cur, (uint32_t)vmax);
@@ -1684,6 +1689,7 @@ static bool ddc_write_vcp_raw_locked(int mon_idx, DDCTransport *io_ddc, const Mo
     if (m1ddc_write_vcp_raw(*io_ddc, vcp_code, raw_val)) return true;
     DDCTransport fresh;
     if (reacquire_ddc_transport_locked(mon_idx, snap, gen, &fresh)) {
+        if (io_ddc->service != NULL) CFRelease(io_ddc->service);
         *io_ddc = fresh;
         return m1ddc_write_vcp_raw(*io_ddc, vcp_code, raw_val);
     }
@@ -2037,7 +2043,20 @@ static void brightness_refresh_monitors_internal(bool *out_any_ddc_read_failed) 
             m->current_brightness = ddc_scale_from_raw((uint32_t)cur, (uint32_t)vmax);
             m->max_brightness = vmax;
             m->has_ddc_read = true;
+            m->ddc_unavailable = false;
+            m->ddc_error[0] = '\0';
         } else {
+            m->ddc_unavailable = true;
+            if (unsup) {
+                copy_str(m->ddc_error, sizeof(m->ddc_error),
+                         "DDC/CI brightness (VCP 0x10) is not supported by this display.");
+            } else if (m->is_inactive_input) {
+                copy_str(m->ddc_error, sizeof(m->ddc_error),
+                         "No DDC/CI response on inactive input (monitor may be asleep or ignoring DDC).");
+            } else {
+                copy_str(m->ddc_error, sizeof(m->ddc_error),
+                         "DDC/CI unavailable: no valid reply from monitor (check if DDC/CI is enabled in OSD).");
+            }
             if (!unsup && !m->is_inactive_input && out_any_ddc_read_failed) {
                 *out_any_ddc_read_failed = true;
             }
@@ -2265,6 +2284,20 @@ static void *brightness_worker_proc(void *arg) {
                         uint16_t raw = (uint16_t)ddc_scale_to_raw(target_bri, raw_max);
                         bool ok = ddc_write_vcp_raw_locked(i, &snap.ddc, &snap, gen, VCP_LUMINANCE, raw);
                         app_log("Worker: mon[%d] bri target=%d raw=%u ok=%d", i, target_bri, raw, ok);
+                        if (!ok) {
+                            bool notify = false;
+                            pthread_mutex_lock(&g_cs);
+                            if (g_monitorGeneration == gen && i < g_monitorCount && !g_monitors[i].ddc_unavailable) {
+                                g_monitors[i].ddc_unavailable = true;
+                                copy_str(g_monitors[i].ddc_error, sizeof(g_monitors[i].ddc_error),
+                                         "DDC/CI write failed: monitor did not accept brightness command.");
+                                notify = true;
+                            }
+                            pthread_mutex_unlock(&g_cs);
+                            if (notify) {
+                                dispatch_ui_sync(NULL, 0, true);
+                            }
+                        }
                     }
                 }
 
@@ -2564,6 +2597,9 @@ static bool brightness_set_by_hardware_id(const char *hardware_id, int brightnes
     pthread_mutex_lock(&g_cs);
     for (int i = 0; i < g_monitorCount; i++) {
         if (monitor_matches_target(&g_monitors[i], hardware_id)) {
+            if (g_monitors[i].ddc_unavailable) {
+                break;
+            }
             g_monitors[i].current_brightness = brightness;
             g_targetBrightness[i] = brightness;
             g_pendingWrite[i] = true;
@@ -2798,6 +2834,8 @@ static int brightness_get_known_monitors(KnownMonitorView *out_list, int max_cou
                     (live[m].legacy_id[0] && strcasecmp(live[m].legacy_id, km->hardware_id) == 0)) {
                     v->is_connected = true;
                     v->is_inactive_input = live[m].is_inactive_input;
+                    v->ddc_unavailable = live[m].ddc_unavailable;
+                    copy_str(v->ddc_error, sizeof(v->ddc_error), live[m].ddc_error);
                     v->current_brightness = live[m].current_brightness;
                     break;
                 }
@@ -2829,6 +2867,8 @@ static int brightness_get_known_monitors(KnownMonitorView *out_list, int max_cou
             v->is_internal = live[m].is_internal;
             v->is_connected = true;
             v->is_inactive_input = live[m].is_inactive_input;
+            v->ddc_unavailable = live[m].ddc_unavailable;
+            copy_str(v->ddc_error, sizeof(v->ddc_error), live[m].ddc_error);
             v->current_brightness = live[m].current_brightness;
         }
     }
@@ -4040,14 +4080,24 @@ static void rebuild_displays_hotkeys_page(double pageW, double *outH) {
                 vmsg1_int(row->slider, "setTag:", TAG_MON_SLIDER_BASE + i);
                 vmsg1_id(row->slider, "setTarget:", g_uiTarget);
                 vmsg1_sel(row->slider, "setAction:", S("onMonitorSliderChanged:"));
+                if (m->ddc_unavailable) {
+                    const char *errMsg = m->ddc_error[0] ? m->ddc_error : "DDC/CI is not available for this display.";
+                    vmsg1_bool(row->slider, "setEnabled:", NO);
+                    vmsg1_id(row->slider, "setToolTip:", ns_str(errMsg));
+                    vmsg1_id(card, "setToolTip:", ns_str(errMsg));
+                }
                 vmsg1_uint(row->slider, "setAutoresizingMask:", AK_ViewWidthSizable);
                 vmsg1_id(card, "addSubview:", row->slider);
                 vmsg0(row->slider, "release");
 
                 char vbuf[24];
-                snprintf(vbuf, sizeof(vbuf), snap.use_points_for_brightness ? "%d pts" : "%d%%", m->current_brightness);
+                if (m->ddc_unavailable) {
+                    copy_str(vbuf, sizeof(vbuf), "N/A");
+                } else {
+                    snprintf(vbuf, sizeof(vbuf), snap.use_points_for_brightness ? "%d pts" : "%d%%", m->current_brightness);
+                }
                 row->valLabel = make_label(vbuf, CGRectMake(colW - 60, 19, 50, 18), 12.0, AK_FONT_MEDIUM,
-                                           msg0(C("NSColor"), "labelColor"));
+                                           msg0(C("NSColor"), m->ddc_unavailable ? "secondaryLabelColor" : "labelColor"));
                 vmsg1_int(row->valLabel, "setAlignment:", AK_AlignRight);
                 vmsg1_uint(row->valLabel, "setAutoresizingMask:", AK_ViewMinXMargin);
                 vmsg1_id(card, "addSubview:", row->valLabel);
@@ -4524,14 +4574,18 @@ static void rebuild_status_menu(id menu) {
             copy_str(titleBuf, sizeof(titleBuf), known[i].display_name);
         }
         id nameL = make_label(titleBuf, CGRectMake(14, 28, 190, 16), 12.0, AK_FONT_SEMIBOLD,
-                              msg0(C("NSColor"), "labelColor"));
+                              msg0(C("NSColor"), known[i].ddc_unavailable ? "secondaryLabelColor" : "labelColor"));
         vmsg1_id(rowView, "addSubview:", nameL);
         vmsg0(nameL, "release");
 
         char vbuf[24];
-        snprintf(vbuf, sizeof(vbuf), pts ? "%d pts" : "%d%%", known[i].current_brightness);
+        if (known[i].ddc_unavailable) {
+            copy_str(vbuf, sizeof(vbuf), "N/A");
+        } else {
+            snprintf(vbuf, sizeof(vbuf), pts ? "%d pts" : "%d%%", known[i].current_brightness);
+        }
         id valL = make_label(vbuf, CGRectMake(208, 28, 48, 16), 11.5, AK_FONT_MEDIUM,
-                             msg0(C("NSColor"), "secondaryLabelColor"));
+                             msg0(C("NSColor"), known[i].ddc_unavailable ? "tertiaryLabelColor" : "secondaryLabelColor"));
         vmsg1_int(valL, "setAlignment:", AK_AlignRight);
         g_menuSliderLabels[idx] = valL;
         vmsg1_id(rowView, "addSubview:", valL);
@@ -4545,6 +4599,12 @@ static void rebuild_status_menu(id menu) {
         vmsg1_int(sl, "setTag:", TAG_MENU_SLIDER_BASE + idx);
         vmsg1_id(sl, "setTarget:", g_uiTarget);
         vmsg1_sel(sl, "setAction:", S("onMenuSliderChanged:"));
+        if (known[i].ddc_unavailable) {
+            const char *errMsg = known[i].ddc_error[0] ? known[i].ddc_error : "DDC/CI is not available for this display.";
+            vmsg1_bool(sl, "setEnabled:", NO);
+            vmsg1_id(sl, "setToolTip:", ns_str(errMsg));
+            vmsg1_id(rowView, "setToolTip:", ns_str(errMsg));
+        }
         vmsg1_id(rowView, "addSubview:", sl);
         vmsg0(sl, "release");
 
