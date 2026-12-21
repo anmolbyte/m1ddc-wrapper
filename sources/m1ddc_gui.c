@@ -60,8 +60,12 @@ typedef struct objc_object NSString;
 #define MAX_APP_MONITORS    32
 #define MAX_KNOWN_MONITORS  64
 #define MAX_SHORTCUT_RULES  128
-#define MAX_APP_PRESETS     32
-#define MAX_SCHEDULE_RULES  32
+#define MAX_APP_PRESETS          32
+#define MAX_SCHEDULE_RULES       32
+#define MAX_MENU_SLIDER_RULES    64
+#define MAX_CUSTOM_GAMMA_FILTERS 16
+#define MAX_PRESET_TRIGGERS      64
+#define GAMMA_FILTER_CUSTOM_BASE 100
 
 enum {
     SLIDER_BRIGHTNESS = (1U << 0),
@@ -225,14 +229,50 @@ typedef struct {
     int brightness;     /* -1 = unchanged, 0..100 */
     int contrast;       /* -1 = unchanged, 0..100 */
     int gamma_filter;   /* -1 = unchanged, 0..GAMMA_FILTER_COUNT-1 */
+    char preset_id[64]; /* optional: trigger an existing preset instead of custom values */
     bool enabled;
 } DdcScheduleRule;
 
 typedef struct {
-    bool use_points_for_brightness;
+    char id[64];
+    char target_monitor_id[128];
+    int feature; /* DDC_FEATURE_BRIGHTNESS, CONTRAST, VOLUME, RED, GREEN, BLUE, GAMMA_DIM */
+} MenuSliderRule;
+
+typedef struct {
+    char id[64];
+    char name[48];
+    int red_pct;    /* 0..100 */
+    int green_pct;  /* 0..100 */
+    int blue_pct;   /* 0..100 */
+    int gamma_x100; /* 50..300 (0.50..3.00) */
+    bool invert;
+} CustomGammaFilter;
+
+typedef struct {
+    char id[64];
+    char preset_id[64];
+    int type;           /* 0 = App Activates, 1 = Scheduled Time */
+    char bundle_id[128];
+    char app_name[128];
+    int hour;           /* 0..23 */
+    int minute;         /* 0..59 */
+    uint8_t days_mask;  /* bit 0=Sun..6=Sat, 0x7F=every day */
+    bool enabled;
+} PresetTrigger;
+
+typedef struct {
     int ddc_read_wait_ms;
     bool start_on_login;
     bool enable_system_color_filters;
+    bool show_default_brightness_sliders;
+    int left_click_action;    /* 0=Popout Menu, 1=None, 2=Toggle Gamma Curve, 3=Toggle Grayscale, 4=Toggle Preset */
+    int left_click_gamma;     /* 0=Last Used, 1..5=built-in, 100+i=custom */
+    char left_click_preset_id[64];
+    int right_click_action;   /* 0=Popout Menu, 1=None, 2=Toggle Gamma Curve, 3=Toggle Grayscale, 4=Toggle Preset */
+    int right_click_gamma;    /* 0=Last Used, 1..5=built-in, 100+i=custom */
+    char right_click_preset_id[64];
+    int last_gamma_filter;    /* Last non-None gamma mode applied (default DARKROOM) */
     BrightnessShortcutRule shortcuts[MAX_SHORTCUT_RULES];
     int shortcut_count;
     KnownMonitorEntry known_monitors[MAX_KNOWN_MONITORS];
@@ -241,6 +281,12 @@ typedef struct {
     int app_preset_count;
     DdcScheduleRule schedules[MAX_SCHEDULE_RULES];
     int schedule_count;
+    MenuSliderRule menu_sliders[MAX_MENU_SLIDER_RULES];
+    int menu_slider_count;
+    CustomGammaFilter custom_gammas[MAX_CUSTOM_GAMMA_FILTERS];
+    int custom_gamma_count;
+    PresetTrigger triggers[MAX_PRESET_TRIGGERS];
+    int trigger_count;
 } AppSettings;
 
 typedef struct {
@@ -342,7 +388,6 @@ static inline void vmsg1_rect(id o, const char *s, CGRect r) { ((void (*)(id, SE
 static inline long imsg0(id o, const char *s) { return ((long (*)(id, SEL))(void *)objc_msgSend)(o, S(s)); }
 static inline unsigned long umsg0(id o, const char *s) { return ((unsigned long (*)(id, SEL))(void *)objc_msgSend)(o, S(s)); }
 static inline BOOL bmsg0(id o, const char *s) { return ((BOOL (*)(id, SEL))(void *)objc_msgSend)(o, S(s)); }
-static inline BOOL bmsg1_id(id o, const char *s, id a) { return ((BOOL (*)(id, SEL, id))(void *)objc_msgSend)(o, S(s), a); }
 static inline CGRect rmsg0(id o, const char *s) { return ((CGRect (*)(id, SEL))(void *)objc_msgSend)(o, S(s)); }
 static inline CGSize szmsg1_id(id o, const char *s, id a) { return ((CGSize (*)(id, SEL, id))(void *)objc_msgSend)(o, S(s), a); }
 
@@ -922,10 +967,15 @@ static void settings_unlock(void) { pthread_mutex_unlock(&g_settingsMutex); }
 static void settings_get_default(AppSettings *s) {
     if (!s) return;
     memset(s, 0, sizeof(*s));
-    s->use_points_for_brightness = false;
     s->ddc_read_wait_ms = DDC_READ_WAIT / 1000;
     s->start_on_login = false;
     s->enable_system_color_filters = false;
+    s->show_default_brightness_sliders = true;
+    s->left_click_action = 0;  /* Open Popout Menu */
+    s->left_click_gamma = 0;   /* Last Used */
+    s->right_click_action = 1; /* None */
+    s->right_click_gamma = 0;  /* Last Used */
+    s->last_gamma_filter = GAMMA_FILTER_DARKROOM;
 }
 
 static bool settings_get_path(char *out, size_t cap) {
@@ -937,8 +987,12 @@ static bool settings_get_path(char *out, size_t cap) {
 static bool has_any_known_settings_key(const JsonValue *root) {
     static const char *const keys[] = {
         "UsePointsForBrightness", "DdcReadWaitMs", "StartOnLogin",
-        "EnableSystemColorFilters", "BrightnessShortcuts", "KnownMonitors",
-        "AppPresets", "DdcSchedules"
+        "EnableSystemColorFilters", "ShowDefaultBrightnessSliders",
+        "LeftClickAction", "LeftClickGamma", "LeftClickPresetId",
+        "RightClickAction", "RightClickGamma", "RightClickPresetId",
+        "LastGammaFilter", "BrightnessShortcuts", "KnownMonitors",
+        "AppPresets", "DdcSchedules", "MenuSliders", "CustomGammaFilters",
+        "PresetTriggers"
     };
     if (!root || root->type != JSON_OBJECT) return false;
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
@@ -953,18 +1007,35 @@ static int clamp_opt_pct(int v) {
     return v;
 }
 
+static bool gamma_mode_is_valid(int mode, const AppSettings *s) {
+    if (mode >= GAMMA_FILTER_NONE && mode < GAMMA_FILTER_COUNT) return true;
+    int idx = mode - GAMMA_FILTER_CUSTOM_BASE;
+    return (s && idx >= 0 && idx < s->custom_gamma_count);
+}
+
 static bool settings_parse_json(const JsonValue *root, AppSettings *s, bool require_known_key) {
     if (!root || root->type != JSON_OBJECT || !s) return false;
     if (require_known_key && !has_any_known_settings_key(root)) return false;
 
     settings_get_default(s);
-    s->use_points_for_brightness = json_get_bool(root, "UsePointsForBrightness", false);
     int rw = json_get_int(root, "DdcReadWaitMs", DDC_READ_WAIT / 1000);
     if (rw < 1) rw = 1;
     if (rw > DDC_READ_WAIT_MAX_MS) rw = DDC_READ_WAIT_MAX_MS;
     s->ddc_read_wait_ms = rw;
     s->start_on_login = json_get_bool(root, "StartOnLogin", false);
     s->enable_system_color_filters = json_get_bool(root, "EnableSystemColorFilters", false);
+    s->show_default_brightness_sliders = json_get_bool(root, "ShowDefaultBrightnessSliders", true);
+    int lca = json_get_int(root, "LeftClickAction", 0);
+    if (lca < 0 || lca > 4) lca = 0;
+    s->left_click_action = lca;
+    s->left_click_gamma = json_get_int(root, "LeftClickGamma", 0);
+    copy_str(s->left_click_preset_id, sizeof(s->left_click_preset_id), json_get_str(root, "LeftClickPresetId", ""));
+    int rca = json_get_int(root, "RightClickAction", 1);
+    if (rca < 0 || rca > 4) rca = 1;
+    s->right_click_action = rca;
+    s->right_click_gamma = json_get_int(root, "RightClickGamma", 0);
+    copy_str(s->right_click_preset_id, sizeof(s->right_click_preset_id), json_get_str(root, "RightClickPresetId", ""));
+    s->last_gamma_filter = json_get_int(root, "LastGammaFilter", GAMMA_FILTER_DARKROOM);
 
     JsonValue *sc = json_object_get(root, "BrightnessShortcuts");
     if (sc && sc->type == JSON_ARRAY) {
@@ -1088,7 +1159,7 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *s, bool requ
             if (es < 0) es = (int)SLIDER_BRIGHTNESS;
             m->enabled_sliders = (uint32_t)(es & 0x7F);
             int gf = json_get_int(it, "GammaFilter", GAMMA_FILTER_NONE);
-            if (gf < 0 || gf >= GAMMA_FILTER_COUNT) gf = GAMMA_FILTER_NONE;
+            if (gf < 0 || (gf >= GAMMA_FILTER_COUNT && gf < GAMMA_FILTER_CUSTOM_BASE)) gf = GAMMA_FILTER_NONE;
             m->gamma_filter = gf;
             int gd = json_get_int(it, "GammaDimPct", 100);
             if (gd < 10) gd = 10;
@@ -1125,7 +1196,7 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *s, bool requ
             p->green      = clamp_opt_pct(json_get_int(it, "Green", -1));
             p->blue       = clamp_opt_pct(json_get_int(it, "Blue", -1));
             int gf = json_get_int(it, "GammaFilter", -1);
-            if (gf < -1 || gf >= GAMMA_FILTER_COUNT) gf = -1;
+            if (gf < -1 || (gf >= GAMMA_FILTER_COUNT && gf < GAMMA_FILTER_CUSTOM_BASE)) gf = -1;
             p->gamma_filter = gf;
             p->disable_night_shift = json_get_bool(it, "DisableNightShift", false);
             p->enabled = json_get_bool(it, "Enabled", true);
@@ -1158,9 +1229,77 @@ static bool settings_parse_json(const JsonValue *root, AppSettings *s, bool requ
             sc->brightness = clamp_opt_pct(json_get_int(it, "Brightness", -1));
             sc->contrast   = clamp_opt_pct(json_get_int(it, "Contrast", -1));
             int gf = json_get_int(it, "GammaFilter", -1);
-            if (gf < -1 || gf >= GAMMA_FILTER_COUNT) gf = -1;
+            if (gf < -1 || (gf >= GAMMA_FILTER_COUNT && gf < GAMMA_FILTER_CUSTOM_BASE)) gf = -1;
             sc->gamma_filter = gf;
+            copy_str(sc->preset_id, sizeof(sc->preset_id), json_get_str(it, "PresetId", ""));
             sc->enabled = json_get_bool(it, "Enabled", true);
+        }
+    }
+
+    JsonValue *ms = json_object_get(root, "MenuSliders");
+    if (ms && ms->type == JSON_ARRAY) {
+        for (size_t i = 0; i < ms->u.arr.count && s->menu_slider_count < MAX_MENU_SLIDER_RULES; i++) {
+            JsonValue *it = ms->u.arr.items[i];
+            if (!it || it->type != JSON_OBJECT) continue;
+            MenuSliderRule *mr = &s->menu_sliders[s->menu_slider_count++];
+            memset(mr, 0, sizeof(*mr));
+            const char *id = json_get_str(it, "Id", "");
+            if (*id) copy_str(mr->id, sizeof(mr->id), id);
+            else generate_rule_id(mr->id, sizeof(mr->id));
+            const char *tgt = json_get_str(it, "TargetMonitorId", "ALL");
+            copy_str(mr->target_monitor_id, sizeof(mr->target_monitor_id), *tgt ? tgt : "ALL");
+            mr->feature = json_get_int(it, "Feature", DDC_FEATURE_BRIGHTNESS);
+        }
+    }
+
+    JsonValue *cg = json_object_get(root, "CustomGammaFilters");
+    if (cg && cg->type == JSON_ARRAY) {
+        for (size_t i = 0; i < cg->u.arr.count && s->custom_gamma_count < MAX_CUSTOM_GAMMA_FILTERS; i++) {
+            JsonValue *it = cg->u.arr.items[i];
+            if (!it || it->type != JSON_OBJECT) continue;
+            CustomGammaFilter *f = &s->custom_gammas[s->custom_gamma_count++];
+            memset(f, 0, sizeof(*f));
+            const char *id = json_get_str(it, "Id", "");
+            if (*id) copy_str(f->id, sizeof(f->id), id);
+            else generate_rule_id(f->id, sizeof(f->id));
+            copy_str(f->name, sizeof(f->name), json_get_str(it, "Name", "Custom Filter"));
+            int rp = json_get_int(it, "RedPct", 100); if (rp < 0) rp = 0; if (rp > 100) rp = 100;
+            int gp = json_get_int(it, "GreenPct", 100); if (gp < 0) gp = 0; if (gp > 100) gp = 100;
+            int bp = json_get_int(it, "BluePct", 100); if (bp < 0) bp = 0; if (bp > 100) bp = 100;
+            int gx = json_get_int(it, "GammaX100", 100); if (gx < 50) gx = 50; if (gx > 300) gx = 300;
+            f->red_pct = rp; f->green_pct = gp; f->blue_pct = bp; f->gamma_x100 = gx;
+            f->invert = json_get_bool(it, "Invert", false);
+        }
+    }
+
+    /* Validate custom gamma references */
+    if (s->left_click_gamma != 0 && !gamma_mode_is_valid(s->left_click_gamma, s)) s->left_click_gamma = 0;
+    if (s->right_click_gamma != 0 && !gamma_mode_is_valid(s->right_click_gamma, s)) s->right_click_gamma = 0;
+    if (s->last_gamma_filter == GAMMA_FILTER_NONE || !gamma_mode_is_valid(s->last_gamma_filter, s)) {
+        s->last_gamma_filter = GAMMA_FILTER_DARKROOM;
+    }
+
+    JsonValue *tr = json_object_get(root, "PresetTriggers");
+    if (tr && tr->type == JSON_ARRAY) {
+        for (size_t i = 0; i < tr->u.arr.count && s->trigger_count < MAX_PRESET_TRIGGERS; i++) {
+            JsonValue *it = tr->u.arr.items[i];
+            if (!it || it->type != JSON_OBJECT) continue;
+            PresetTrigger *t = &s->triggers[s->trigger_count++];
+            memset(t, 0, sizeof(*t));
+            const char *id = json_get_str(it, "Id", "");
+            if (*id) copy_str(t->id, sizeof(t->id), id);
+            else generate_rule_id(t->id, sizeof(t->id));
+            copy_str(t->preset_id, sizeof(t->preset_id), json_get_str(it, "PresetId", ""));
+            int ty = json_get_int(it, "Type", 0);
+            t->type = (ty == 1) ? 1 : 0;
+            copy_str(t->bundle_id, sizeof(t->bundle_id), json_get_str(it, "BundleId", ""));
+            copy_str(t->app_name, sizeof(t->app_name), json_get_str(it, "AppName", ""));
+            int hr = json_get_int(it, "Hour", 21); if (hr < 0) hr = 0; if (hr > 23) hr = 23;
+            int mn = json_get_int(it, "Minute", 0); if (mn < 0) mn = 0; if (mn > 59) mn = 59;
+            t->hour = hr; t->minute = mn;
+            int dm = json_get_int(it, "DaysMask", 0x7F);
+            t->days_mask = (uint8_t)((dm & 0x7F) ? (dm & 0x7F) : 0x7F);
+            t->enabled = json_get_bool(it, "Enabled", true);
         }
     }
     return true;
@@ -1170,10 +1309,17 @@ static JsonValue *settings_build_json(const AppSettings *s) {
     JsonValue *root = json_new_object();
     if (!root) return NULL;
 
-    json_object_set(root, "UsePointsForBrightness", json_new_bool(s->use_points_for_brightness));
     json_object_set(root, "DdcReadWaitMs", json_new_number((double)s->ddc_read_wait_ms));
     json_object_set(root, "StartOnLogin", json_new_bool(s->start_on_login));
     json_object_set(root, "EnableSystemColorFilters", json_new_bool(s->enable_system_color_filters));
+    json_object_set(root, "ShowDefaultBrightnessSliders", json_new_bool(s->show_default_brightness_sliders));
+    json_object_set(root, "LeftClickAction", json_new_number((double)s->left_click_action));
+    json_object_set(root, "LeftClickGamma", json_new_number((double)s->left_click_gamma));
+    json_object_set(root, "LeftClickPresetId", json_new_string(s->left_click_preset_id));
+    json_object_set(root, "RightClickAction", json_new_number((double)s->right_click_action));
+    json_object_set(root, "RightClickGamma", json_new_number((double)s->right_click_gamma));
+    json_object_set(root, "RightClickPresetId", json_new_string(s->right_click_preset_id));
+    json_object_set(root, "LastGammaFilter", json_new_number((double)s->last_gamma_filter));
 
     JsonValue *arr_sc = json_new_array();
     if (arr_sc) {
@@ -1281,10 +1427,63 @@ static JsonValue *settings_build_json(const AppSettings *s) {
             json_object_set(so, "Brightness", json_new_number((double)sc->brightness));
             json_object_set(so, "Contrast", json_new_number((double)sc->contrast));
             json_object_set(so, "GammaFilter", json_new_number((double)sc->gamma_filter));
+            json_object_set(so, "PresetId", json_new_string(sc->preset_id));
             json_object_set(so, "Enabled", json_new_bool(sc->enabled));
             json_array_append(arr_ds, so);
         }
         json_object_set(root, "DdcSchedules", arr_ds);
+    }
+
+    JsonValue *arr_ms = json_new_array();
+    if (arr_ms) {
+        for (int i = 0; i < s->menu_slider_count && i < MAX_MENU_SLIDER_RULES; i++) {
+            const MenuSliderRule *mr = &s->menu_sliders[i];
+            JsonValue *mo = json_new_object();
+            if (!mo) continue;
+            json_object_set(mo, "Id", json_new_string(mr->id));
+            json_object_set(mo, "TargetMonitorId", json_new_string(mr->target_monitor_id));
+            json_object_set(mo, "Feature", json_new_number((double)mr->feature));
+            json_array_append(arr_ms, mo);
+        }
+        json_object_set(root, "MenuSliders", arr_ms);
+    }
+
+    JsonValue *arr_cg = json_new_array();
+    if (arr_cg) {
+        for (int i = 0; i < s->custom_gamma_count && i < MAX_CUSTOM_GAMMA_FILTERS; i++) {
+            const CustomGammaFilter *f = &s->custom_gammas[i];
+            JsonValue *fo = json_new_object();
+            if (!fo) continue;
+            json_object_set(fo, "Id", json_new_string(f->id));
+            json_object_set(fo, "Name", json_new_string(f->name));
+            json_object_set(fo, "RedPct", json_new_number((double)f->red_pct));
+            json_object_set(fo, "GreenPct", json_new_number((double)f->green_pct));
+            json_object_set(fo, "BluePct", json_new_number((double)f->blue_pct));
+            json_object_set(fo, "GammaX100", json_new_number((double)f->gamma_x100));
+            json_object_set(fo, "Invert", json_new_bool(f->invert));
+            json_array_append(arr_cg, fo);
+        }
+        json_object_set(root, "CustomGammaFilters", arr_cg);
+    }
+
+    JsonValue *arr_tr = json_new_array();
+    if (arr_tr) {
+        for (int i = 0; i < s->trigger_count && i < MAX_PRESET_TRIGGERS; i++) {
+            const PresetTrigger *t = &s->triggers[i];
+            JsonValue *to = json_new_object();
+            if (!to) continue;
+            json_object_set(to, "Id", json_new_string(t->id));
+            json_object_set(to, "PresetId", json_new_string(t->preset_id));
+            json_object_set(to, "Type", json_new_number((double)t->type));
+            json_object_set(to, "BundleId", json_new_string(t->bundle_id));
+            json_object_set(to, "AppName", json_new_string(t->app_name));
+            json_object_set(to, "Hour", json_new_number((double)t->hour));
+            json_object_set(to, "Minute", json_new_number((double)t->minute));
+            json_object_set(to, "DaysMask", json_new_number((double)t->days_mask));
+            json_object_set(to, "Enabled", json_new_bool(t->enabled));
+            json_array_append(arr_tr, to);
+        }
+        json_object_set(root, "PresetTriggers", arr_tr);
     }
     return root;
 }
@@ -1902,6 +2101,13 @@ static bool ddc_write_vcp_raw_locked(int mon_idx, DDCTransport *io_ddc, const Mo
 }
 
 static const char *gamma_filter_name(int mode) {
+    if (mode >= GAMMA_FILTER_CUSTOM_BASE && g_settings) {
+        int idx = mode - GAMMA_FILTER_CUSTOM_BASE;
+        if (idx >= 0 && idx < g_settings->custom_gamma_count && g_settings->custom_gammas[idx].name[0]) {
+            return g_settings->custom_gammas[idx].name;
+        }
+        return "Custom Filter";
+    }
     switch (mode) {
         case GAMMA_FILTER_DARKROOM:    return "Darkroom (Red Invert)";
         case GAMMA_FILTER_INVERT:      return "Classic Invert";
@@ -1912,10 +2118,31 @@ static const char *gamma_filter_name(int mode) {
     }
 }
 
-static void gamma_build_table(int mode, int dim_pct, CGGammaValue *r, CGGammaValue *g, CGGammaValue *b) {
+static void gamma_build_table_with_settings(int mode, int dim_pct, const AppSettings *s,
+                                            CGGammaValue *r, CGGammaValue *g, CGGammaValue *b) {
     if (dim_pct < 10) dim_pct = 10;
     if (dim_pct > 100) dim_pct = 100;
     float scale = (float)dim_pct / 100.0f;
+
+    if (mode >= GAMMA_FILTER_CUSTOM_BASE && s) {
+        int idx = mode - GAMMA_FILTER_CUSTOM_BASE;
+        if (idx >= 0 && idx < s->custom_gamma_count) {
+            const CustomGammaFilter *f = &s->custom_gammas[idx];
+            float rs = (float)f->red_pct / 100.0f * scale;
+            float gs = (float)f->green_pct / 100.0f * scale;
+            float bs = (float)f->blue_pct / 100.0f * scale;
+            float gv = (float)(f->gamma_x100 > 0 ? f->gamma_x100 : 100) / 100.0f;
+            for (int i = 0; i < 256; i++) {
+                float x = (float)i / 255.0f;
+                float y = f->invert ? (1.0f - powf(x, gv)) : powf(x, gv);
+                r[i] = y * rs;
+                g[i] = y * gs;
+                b[i] = y * bs;
+            }
+            return;
+        }
+    }
+
     for (int i = 0; i < 256; i++) {
         float x = (float)i / 255.0f;
         switch (mode) {
@@ -1951,6 +2178,10 @@ static void gamma_build_table(int mode, int dim_pct, CGGammaValue *r, CGGammaVal
                 break;
         }
     }
+}
+
+static void gamma_build_table(int mode, int dim_pct, CGGammaValue *r, CGGammaValue *g, CGGammaValue *b) {
+    gamma_build_table_with_settings(mode, dim_pct, g_settings, r, g, b);
 }
 
 #ifndef M1DDC_GUI_TEST
@@ -2116,11 +2347,32 @@ static int find_matching_known_monitor_locked(const MonitorInfo *m) {
     return -1;
 }
 
+static uint32_t slider_bit_for_feature(int feature) {
+    switch (feature) {
+        case DDC_FEATURE_BRIGHTNESS: return SLIDER_BRIGHTNESS;
+        case DDC_FEATURE_CONTRAST:   return SLIDER_CONTRAST;
+        case DDC_FEATURE_VOLUME:     return SLIDER_VOLUME;
+        case DDC_FEATURE_RED:        return SLIDER_RED;
+        case DDC_FEATURE_GREEN:      return SLIDER_GREEN;
+        case DDC_FEATURE_BLUE:       return SLIDER_BLUE;
+        case DDC_FEATURE_GAMMA_DIM:  return SLIDER_GAMMA_DIM;
+        default:                     return 0;
+    }
+}
+
+static bool monitor_matches_target(const MonitorInfo *m, const char *target_id);
+
 static uint32_t lookup_known_slider_mask(const MonitorInfo *m) {
     if (!g_settings || !m) return SLIDER_BRIGHTNESS;
     settings_lock();
     int k = find_matching_known_monitor_locked(m);
     uint32_t mask = (k >= 0) ? g_settings->known_monitors[k].enabled_sliders : SLIDER_BRIGHTNESS;
+    for (int i = 0; i < g_settings->menu_slider_count; i++) {
+        const MenuSliderRule *mr = &g_settings->menu_sliders[i];
+        if (monitor_matches_target(m, mr->target_monitor_id)) {
+            mask |= slider_bit_for_feature(mr->feature);
+        }
+    }
     settings_unlock();
     return mask;
 }
@@ -2148,6 +2400,13 @@ static bool is_monitor_referenced_in_rules_locked(const KnownMonitorEntry *km) {
             return true;
         }
     }
+    for (int i = 0; i < g_settings->menu_slider_count; i++) {
+        const char *tid = g_settings->menu_sliders[i].target_monitor_id;
+        if (strcasecmp(tid, km->hardware_id) == 0 ||
+            (km->legacy_id[0] && strcasecmp(tid, km->legacy_id) == 0)) {
+            return true;
+        }
+    }
     return false;
 }
 
@@ -2169,6 +2428,12 @@ static void migrate_monitor_id_in_rules_locked(const char *old_id, const char *n
         if (strcasecmp(g_settings->schedules[sc].target_monitor_id, old_id) == 0) {
             copy_str(g_settings->schedules[sc].target_monitor_id,
                      sizeof(g_settings->schedules[sc].target_monitor_id), new_id);
+        }
+    }
+    for (int ms = 0; ms < g_settings->menu_slider_count; ms++) {
+        if (strcasecmp(g_settings->menu_sliders[ms].target_monitor_id, old_id) == 0) {
+            copy_str(g_settings->menu_sliders[ms].target_monitor_id,
+                     sizeof(g_settings->menu_sliders[ms].target_monitor_id), new_id);
         }
     }
 }
@@ -3278,6 +3543,7 @@ static bool brightness_set_extra_slider(const char *hardware_id, int feature, in
     return ok;
 }
 
+#ifdef M1DDC_GUI_TEST
 static bool brightness_set_monitor_sliders_mask(const char *hardware_id, uint32_t mask) {
     if (!hardware_id || !*hardware_id || !g_settings) return false;
     mask &= 0x7FU;
@@ -3311,10 +3577,11 @@ static bool brightness_set_monitor_sliders_mask(const char *hardware_id, uint32_
     if (changed) settings_save_locked(g_settings);
     return changed;
 }
+#endif
 
 static bool brightness_set_monitor_gamma(const char *target_id, int filter_mode, int dim_pct) {
     if (!target_id || !*target_id) return false;
-    if (filter_mode < 0 || filter_mode >= GAMMA_FILTER_COUNT) filter_mode = GAMMA_FILTER_NONE;
+    if (g_settings && !gamma_mode_is_valid(filter_mode, g_settings)) filter_mode = GAMMA_FILTER_NONE;
 
     char matched_ids[MAX_APP_MONITORS][128];
     int mcnt = 0;
@@ -3330,6 +3597,9 @@ static bool brightness_set_monitor_gamma(const char *target_id, int filter_mode,
 
     if (g_settings) {
         settings_lock();
+        if (filter_mode != GAMMA_FILTER_NONE) {
+            g_settings->last_gamma_filter = filter_mode;
+        }
         for (int k = 0; k < g_settings->known_monitor_count; k++) {
             KnownMonitorEntry *km = &g_settings->known_monitors[k];
             bool hit = (strcasecmp(target_id, "ALL") == 0);
@@ -3358,7 +3628,7 @@ static void brightness_apply_rule_values(const char *target_id, int bri, int con
     if (r >= 0)   brightness_adjust_feature(target_id, DDC_FEATURE_RED, SHORTCUT_SET_TO, r);
     if (g >= 0)   brightness_adjust_feature(target_id, DDC_FEATURE_GREEN, SHORTCUT_SET_TO, g);
     if (b >= 0)   brightness_adjust_feature(target_id, DDC_FEATURE_BLUE, SHORTCUT_SET_TO, b);
-    if (gamma_filter >= 0 && gamma_filter < GAMMA_FILTER_COUNT) {
+    if (gamma_filter >= 0 && (!g_settings || gamma_mode_is_valid(gamma_filter, g_settings))) {
         brightness_set_monitor_gamma(target_id, gamma_filter, -1);
     }
 }
@@ -3370,6 +3640,19 @@ static bool app_preset_on_app_activated(const char *bundle_id) {
     bool any_disable_ns = false;
 
     settings_lock();
+    for (int i = 0; i < g_settings->trigger_count && mcnt < MAX_APP_PRESETS; i++) {
+        const PresetTrigger *t = &g_settings->triggers[i];
+        if (!t->enabled || t->type != 0 || !t->bundle_id[0] || !t->preset_id[0]) continue;
+        if (strcasecmp(t->bundle_id, bundle_id) == 0) {
+            for (int p = 0; p < g_settings->app_preset_count; p++) {
+                if (g_settings->app_presets[p].enabled && strcmp(g_settings->app_presets[p].id, t->preset_id) == 0) {
+                    matched[mcnt++] = g_settings->app_presets[p];
+                    if (g_settings->app_presets[p].disable_night_shift) any_disable_ns = true;
+                    break;
+                }
+            }
+        }
+    }
     for (int i = 0; i < g_settings->app_preset_count && mcnt < MAX_APP_PRESETS; i++) {
         const AppPresetRule *p = &g_settings->app_presets[i];
         if (!p->enabled || !p->bundle_id[0]) continue;
@@ -3396,7 +3679,7 @@ static bool app_preset_on_app_activated(const char *bundle_id) {
 static int schedule_compute_next_delay_sec(const AppSettings *s, time_t now,
                                            int *out_indices, int max_out, int *out_count) {
     if (out_count) *out_count = 0;
-    if (!s || s->schedule_count <= 0) return -1;
+    if (!s || (s->schedule_count <= 0 && s->trigger_count <= 0)) return -1;
 
     struct tm lt;
     localtime_r(&now, &lt);
@@ -3416,10 +3699,7 @@ static int schedule_compute_next_delay_sec(const AppSettings *s, time_t now,
             int dow = (cur_dow + off) % 7;
             if (!(dmask & (1U << dow))) continue;
             int d = off * 86400 + (tgt_sec - cur_sec);
-            if (d > 0) {
-                rule_delta = d;
-                break;
-            }
+            if (d > 0) { rule_delta = d; break; }
         }
         if (rule_delta <= 0) continue;
 
@@ -3429,6 +3709,27 @@ static int schedule_compute_next_delay_sec(const AppSettings *s, time_t now,
             if (out_indices && cnt < max_out) out_indices[cnt++] = i;
         } else if (rule_delta == best_delta) {
             if (out_indices && cnt < max_out) out_indices[cnt++] = i;
+        }
+    }
+    for (int i = 0; i < s->trigger_count; i++) {
+        const PresetTrigger *t = &s->triggers[i];
+        if (!t->enabled || t->type != 1 || !t->preset_id[0]) continue;
+        uint8_t dmask = t->days_mask ? t->days_mask : 0x7F;
+        int tgt_sec = t->hour * 3600 + t->minute * 60;
+        int rule_delta = -1;
+        for (int off = 0; off < 8; off++) {
+            int dow = (cur_dow + off) % 7;
+            if (!(dmask & (1U << dow))) continue;
+            int d = off * 86400 + (tgt_sec - cur_sec);
+            if (d > 0) { rule_delta = d; break; }
+        }
+        if (rule_delta <= 0) continue;
+        if (best_delta < 0 || rule_delta < best_delta) {
+            best_delta = rule_delta;
+            cnt = 0;
+            if (out_indices && cnt < max_out) out_indices[cnt++] = 1000 + i;
+        } else if (rule_delta == best_delta) {
+            if (out_indices && cnt < max_out) out_indices[cnt++] = 1000 + i;
         }
     }
     if (out_count) *out_count = cnt;
@@ -3448,6 +3749,8 @@ static void schedule_fire_cb(void *ctx) {
 
     DdcScheduleRule to_run[MAX_SCHEDULE_RULES];
     int rcnt = 0;
+    AppPresetRule trig_presets[MAX_PRESET_TRIGGERS];
+    int tpcnt = 0;
     settings_lock();
     if (g_settings) {
         for (int i = 0; i < g_settings->schedule_count && rcnt < MAX_SCHEDULE_RULES; i++) {
@@ -3459,10 +3762,53 @@ static void schedule_fire_cb(void *ctx) {
                 to_run[rcnt++] = *sc;
             }
         }
+        for (int i = 0; i < g_settings->trigger_count && tpcnt < MAX_PRESET_TRIGGERS; i++) {
+            const PresetTrigger *t = &g_settings->triggers[i];
+            if (!t->enabled || t->type != 1 || !t->preset_id[0]) continue;
+            uint8_t dmask = t->days_mask ? t->days_mask : 0x7F;
+            if (!(dmask & (1U << cur_dow))) continue;
+            if (t->hour == lt.tm_hour && t->minute == lt.tm_min) {
+                for (int p = 0; p < g_settings->app_preset_count; p++) {
+                    if (g_settings->app_presets[p].enabled && strcmp(g_settings->app_presets[p].id, t->preset_id) == 0) {
+                        trig_presets[tpcnt++] = g_settings->app_presets[p];
+                        break;
+                    }
+                }
+            }
+        }
     }
     settings_unlock();
 
+    for (int i = 0; i < tpcnt; i++) {
+        brightness_apply_rule_values(trig_presets[i].target_monitor_id, trig_presets[i].brightness,
+                                     trig_presets[i].contrast, trig_presets[i].volume,
+                                     trig_presets[i].red, trig_presets[i].green, trig_presets[i].blue,
+                                     trig_presets[i].gamma_filter);
+        nightshift_set_override(trig_presets[i].disable_night_shift);
+    }
+
     for (int i = 0; i < rcnt; i++) {
+        if (to_run[i].preset_id[0]) {
+            AppPresetRule pr;
+            bool found = false;
+            settings_lock();
+            if (g_settings) {
+                for (int p = 0; p < g_settings->app_preset_count; p++) {
+                    if (strcmp(g_settings->app_presets[p].id, to_run[i].preset_id) == 0) {
+                        pr = g_settings->app_presets[p];
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            settings_unlock();
+            if (found) {
+                brightness_apply_rule_values(pr.target_monitor_id, pr.brightness, pr.contrast,
+                                             pr.volume, pr.red, pr.green, pr.blue, pr.gamma_filter);
+                nightshift_set_override(pr.disable_night_shift);
+                continue;
+            }
+        }
         brightness_apply_rule_values(to_run[i].target_monitor_id,
                                      to_run[i].brightness, to_run[i].contrast,
                                      -1, -1, -1, -1, to_run[i].gamma_filter);
@@ -4211,6 +4557,28 @@ static void hotkeys_cleanup(void) {
 #define TAG_SC_CON_BASE         36400
 #define TAG_SC_GAMMA_BASE       36500
 #define TAG_SC_DEL_BASE         36600
+#define TAG_SC_PRESET_BASE      36700
+#define TAG_PR_NAME_BASE        35900
+#define TAG_TR_PRESET_BASE      39000
+#define TAG_TR_TYPE_BASE        39100
+#define TAG_TR_BROWSE_BASE      39200
+#define TAG_TR_RUNNING_BASE     39300
+#define TAG_TR_TIME_BASE        39400
+#define TAG_TR_ENABLE_BASE      39500
+#define TAG_TR_DEL_BASE         39600
+#define TAG_SL_DEFAULT_CHK      34600
+#define TAG_MSL_TARGET_BASE     37000
+#define TAG_MSL_FEAT_BASE       37100
+#define TAG_MSL_DEL_BASE        37200
+#define TAG_CG_NAME_BASE        38000
+#define TAG_CG_R_BASE           38100
+#define TAG_CG_G_BASE           38200
+#define TAG_CG_B_BASE           38300
+#define TAG_CG_GAMMA_BASE       38400
+#define TAG_CG_INV_BASE         38500
+#define TAG_CG_DEL_BASE         38600
+#define TAG_CLICK_PRESET_LEFT   505
+#define TAG_CLICK_PRESET_RIGHT  506
 
 static AppSettings g_appSettings;
 static id g_uiTarget = nil;
@@ -4249,10 +4617,26 @@ typedef struct {
     int target_count;
 } UiSchedCard;
 
+typedef struct {
+    char id[64];
+    id runningPop;
+    char run_bundles[64][128];
+    char run_names[64][128];
+    int run_count;
+} UiTriggerRow;
+
 static UiPresetCard *g_uiPresets = NULL;
 static int           g_uiPresetCount = 0;
+static UiTriggerRow *g_uiTriggers = NULL;
+static int           g_uiTriggerCount = 0;
 static UiSchedCard  *g_uiScheds = NULL;
 static int           g_uiSchedCount = 0;
+static UiSchedCard  *g_uiMenuSliders = NULL;
+static int           g_uiMenuSliderCount = 0;
+static char          g_uiCustomGammaIds[MAX_CUSTOM_GAMMA_FILTERS][64];
+static int           g_uiCustomGammaCount = 0;
+static char          g_uiClickPresetIds[MAX_APP_PRESETS][64];
+static int           g_uiClickPresetCount = 0;
 
 typedef struct {
     char hardware_id[128];
@@ -4287,11 +4671,9 @@ static int        g_uiMonCount = 0;
 static UiRuleCard *g_uiCards = NULL;
 static int        g_uiCardCount = 0;
 
-static id g_briUnitPop = nil;
 static id g_genLoginChk = nil;
 static id g_genWaitField = nil;
 static id g_genWaitStepper = nil;
-static id g_genUnitPop = nil;
 static id g_genStatusLbl = nil;
 
 static uint64_t g_reconfigSeq = 0;
@@ -4379,13 +4761,8 @@ static void main_sync_cb(void *ctx) {
             }
         }
     } else if (m->hw_id[0]) {
-        bool pts = false;
-        settings_lock();
-        pts = g_appSettings.use_points_for_brightness;
-        settings_unlock();
-
         char txt[32];
-        snprintf(txt, sizeof(txt), pts ? "%d pts" : "%d%%", m->brightness);
+        snprintf(txt, sizeof(txt), "%d", m->brightness);
 
         for (int i = 0; i < g_uiMonCount && g_uiMonRows; i++) {
             if (g_uiMonRows[i].is_connected && strcasecmp(g_uiMonRows[i].hardware_id, m->hw_id) == 0) {
@@ -4768,11 +5145,13 @@ static void clear_doc_view_children(void) {
     g_uiCardCount = 0;
     g_uiPresetCount = 0;
     g_uiSchedCount = 0;
-    g_briUnitPop = nil;
+    g_uiTriggerCount = 0;
+    g_uiMenuSliderCount = 0;
+    g_uiCustomGammaCount = 0;
+    g_uiClickPresetCount = 0;
     g_genLoginChk = nil;
     g_genWaitField = nil;
     g_genWaitStepper = nil;
-    g_genUnitPop = nil;
     g_genStatusLbl = nil;
 }
 
@@ -4851,20 +5230,6 @@ static void rebuild_displays_hotkeys_page(double pageW, double *outH) {
                          msg0(C("NSColor"), "labelColor"));
     vmsg1_id(g_docView, "addSubview:", hdr1);
     vmsg0(hdr1, "release");
-
-    id uHdrLbl = make_label("Unit:", CGRectMake(padX + colW - 336, y + 2, 36, 18), 12.0, AK_FONT_REGULAR,
-                            msg0(C("NSColor"), "secondaryLabelColor"));
-    vmsg1_uint(uHdrLbl, "setAutoresizingMask:", AK_ViewMinXMargin);
-    vmsg1_id(g_docView, "addSubview:", uHdrLbl);
-    vmsg0(uHdrLbl, "release");
-
-    g_briUnitPop = make_popup(CGRectMake(padX + colW - 296, y - 2, 150, 25), 202, "onUnitChanged:");
-    vmsg1_id(g_briUnitPop, "addItemWithTitle:", ns_str("Percentage (%)"));
-    vmsg1_id(g_briUnitPop, "addItemWithTitle:", ns_str("Points (pts)"));
-    vmsg1_int(g_briUnitPop, "selectItemAtIndex:", snap.use_points_for_brightness ? 1 : 0);
-    vmsg1_uint(g_briUnitPop, "setAutoresizingMask:", AK_ViewMinXMargin);
-    vmsg1_id(g_docView, "addSubview:", g_briUnitPop);
-    vmsg0(g_briUnitPop, "release");
 
     id refBtn = make_button("Refresh Displays", CGRectMake(padX + colW - 134, y - 3, 134, 26), 101, "onRefreshClicked:");
     vmsg1_uint(refBtn, "setAutoresizingMask:", AK_ViewMinXMargin);
@@ -4968,7 +5333,7 @@ static void rebuild_displays_hotkeys_page(double pageW, double *outH) {
                 if (m->ddc_unavailable) {
                     copy_str(vbuf, sizeof(vbuf), "N/A");
                 } else {
-                    snprintf(vbuf, sizeof(vbuf), snap.use_points_for_brightness ? "%d pts" : "%d%%", m->current_brightness);
+                    snprintf(vbuf, sizeof(vbuf), "%d", m->current_brightness);
                 }
                 row->valLabel = make_label(vbuf, CGRectMake(colW - 60, 19, 50, 18), 12.0, AK_FONT_MEDIUM,
                                            msg0(C("NSColor"), m->ddc_unavailable ? "secondaryLabelColor" : "labelColor"));
@@ -5256,77 +5621,10 @@ static void rebuild_displays_hotkeys_page(double pageW, double *outH) {
     *outH = y + 16.0;
 }
 
-static void rebuild_general_backup_page(double pageW, double *outH) {
+static void rebuild_export_page(double pageW, double *outH) {
     double padX = 20.0;
     double y = 18.0;
     double colW = pageW - padX * 2.0;
-
-    settings_lock();
-    AppSettings snap = g_appSettings;
-    settings_unlock();
-
-    id h1 = make_label("General & DDC Tuning", CGRectMake(padX, y, colW, 22), 15.0, AK_FONT_SEMIBOLD,
-                       msg0(C("NSColor"), "labelColor"));
-    vmsg1_id(g_docView, "addSubview:", h1);
-    vmsg0(h1, "release");
-    y += 28.0;
-
-    bool login = snap.start_on_login || startup_is_enabled();
-    g_genLoginChk = make_checkbox("Launch m1ddc GUI quietly at login (menu bar only)",
-                                  CGRectMake(padX, y, colW, 22), 201, login, "onLoginChkChanged:");
-    vmsg1_id(g_docView, "addSubview:", g_genLoginChk);
-    vmsg0(g_genLoginChk, "release");
-    y += 30.0;
-
-    id uLbl = make_label("Brightness Display Unit:", CGRectMake(padX, y + 3, 170, 18), 12.5, AK_FONT_REGULAR,
-                         msg0(C("NSColor"), "labelColor"));
-    vmsg1_id(g_docView, "addSubview:", uLbl);
-    vmsg0(uLbl, "release");
-
-    g_genUnitPop = make_popup(CGRectMake(padX + 175, y, 160, 25), 202, "onUnitChanged:");
-    vmsg1_id(g_genUnitPop, "addItemWithTitle:", ns_str("Percentage (%)"));
-    vmsg1_id(g_genUnitPop, "addItemWithTitle:", ns_str("Points (pts)"));
-    vmsg1_int(g_genUnitPop, "selectItemAtIndex:", snap.use_points_for_brightness ? 1 : 0);
-    vmsg1_id(g_docView, "addSubview:", g_genUnitPop);
-    vmsg0(g_genUnitPop, "release");
-    y += 34.0;
-
-    id wLbl = make_label("DDC Read Wait (ms):", CGRectMake(padX, y + 3, 170, 18), 12.5, AK_FONT_REGULAR,
-                         msg0(C("NSColor"), "labelColor"));
-    vmsg1_id(g_docView, "addSubview:", wLbl);
-    vmsg0(wLbl, "release");
-
-    char wbuf[16];
-    snprintf(wbuf, sizeof(wbuf), "%d", snap.ddc_read_wait_ms);
-    g_genWaitField = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(padX + 175, y + 1, 68, 23));
-    vmsg1_bool(g_genWaitField, "setEditable:", YES);
-    vmsg1_bool(g_genWaitField, "setBezeled:", YES);
-    vmsg1_bool(g_genWaitField, "setDrawsBackground:", YES);
-    vmsg1_id(g_genWaitField, "setStringValue:", ns_str(wbuf));
-    vmsg1_int(g_genWaitField, "setAlignment:", AK_AlignRight);
-    vmsg1_int(g_genWaitField, "setTag:", 203);
-    vmsg1_id(g_genWaitField, "setDelegate:", g_uiTarget);
-    vmsg1_id(g_docView, "addSubview:", g_genWaitField);
-    vmsg0(g_genWaitField, "release");
-
-    g_genWaitStepper = msg1_rect(msg0(C("NSStepper"), "alloc"), "initWithFrame:", CGRectMake(padX + 247, y + 1, 19, 23));
-    vmsg1_dbl(g_genWaitStepper, "setMinValue:", 1.0);
-    vmsg1_dbl(g_genWaitStepper, "setMaxValue:", (double)DDC_READ_WAIT_MAX_MS);
-    vmsg1_dbl(g_genWaitStepper, "setIncrement:", 10.0);
-    vmsg1_bool(g_genWaitStepper, "setValueWraps:", NO);
-    vmsg1_int(g_genWaitStepper, "setIntegerValue:", snap.ddc_read_wait_ms);
-    vmsg1_int(g_genWaitStepper, "setTag:", 204);
-    vmsg1_id(g_genWaitStepper, "setTarget:", g_uiTarget);
-    vmsg1_sel(g_genWaitStepper, "setAction:", S("onDdcWaitStepper:"));
-    vmsg1_id(g_docView, "addSubview:", g_genWaitStepper);
-    vmsg0(g_genWaitStepper, "release");
-
-    id wHint = make_label("Default 50 ms. Increase if DDC reads fail on a monitor.",
-                          CGRectMake(padX + 276, y + 4, colW - 276, 18), 11.5, AK_FONT_REGULAR,
-                          msg0(C("NSColor"), "secondaryLabelColor"));
-    vmsg1_id(g_docView, "addSubview:", wHint);
-    vmsg0(wHint, "release");
-    y += 46.0;
 
     id h2 = make_label("Preferences Backup (JSON)", CGRectMake(padX, y, colW, 22), 15.0, AK_FONT_SEMIBOLD,
                        msg0(C("NSColor"), "labelColor"));
@@ -5379,6 +5677,79 @@ static void rebuild_general_backup_page(double pageW, double *outH) {
     *outH = y;
 }
 
+static void add_gamma_popup_items(id pop, const char *prefix_label, bool include_normal, const AppSettings *snap) {
+    if (prefix_label) vmsg1_id(pop, "addItemWithTitle:", ns_str(prefix_label));
+    int start = include_normal ? 0 : 1;
+    for (int fm = start; fm < GAMMA_FILTER_COUNT; fm++) {
+        vmsg1_id(pop, "addItemWithTitle:", ns_str(gamma_filter_name(fm)));
+    }
+    if (snap) {
+        for (int c = 0; c < snap->custom_gamma_count; c++) {
+            const char *nm = snap->custom_gammas[c].name[0] ? snap->custom_gammas[c].name : "Custom Filter";
+            vmsg1_id(pop, "addItemWithTitle:", ns_str(nm));
+        }
+    }
+}
+
+static int gamma_mode_from_popup_idx(int sel, bool has_prefix, bool include_normal, const AppSettings *snap) {
+    int idx = sel;
+    if (has_prefix) {
+        if (idx <= 0) return include_normal ? -1 : 0; /* -1=Unchanged, 0=Last Used */
+        idx--;
+    }
+    int start = include_normal ? 0 : 1;
+    int builtin_count = GAMMA_FILTER_COUNT - start;
+    if (idx < builtin_count) return start + idx;
+    int cidx = idx - builtin_count;
+    if (snap && cidx >= 0 && cidx < snap->custom_gamma_count) return GAMMA_FILTER_CUSTOM_BASE + cidx;
+    return include_normal ? -1 : 0;
+}
+
+static int popup_idx_from_gamma_mode(int mode, bool has_prefix, bool include_normal, const AppSettings *snap) {
+    int base = has_prefix ? 1 : 0;
+    int start = include_normal ? 0 : 1;
+    if (has_prefix && (mode < 0 || (!include_normal && mode == 0))) return 0;
+    if (mode >= start && mode < GAMMA_FILTER_COUNT) return base + (mode - start);
+    if (mode >= GAMMA_FILTER_CUSTOM_BASE && snap) {
+        int cidx = mode - GAMMA_FILTER_CUSTOM_BASE;
+        if (cidx >= 0 && cidx < snap->custom_gamma_count) return base + (GAMMA_FILTER_COUNT - start) + cidx;
+    }
+    return 0;
+}
+
+static int feature_to_slider_pop_idx(int feat) {
+    switch (feat) {
+        case DDC_FEATURE_CONTRAST:  return 1;
+        case DDC_FEATURE_VOLUME:    return 2;
+        case DDC_FEATURE_RED:       return 3;
+        case DDC_FEATURE_GREEN:     return 4;
+        case DDC_FEATURE_BLUE:      return 5;
+        case DDC_FEATURE_GAMMA_DIM: return 6;
+        default:                    return 0;
+    }
+}
+
+static int slider_pop_idx_to_feature(int idx) {
+    static const int feats[] = {
+        DDC_FEATURE_BRIGHTNESS, DDC_FEATURE_CONTRAST, DDC_FEATURE_VOLUME,
+        DDC_FEATURE_RED, DDC_FEATURE_GREEN, DDC_FEATURE_BLUE, DDC_FEATURE_GAMMA_DIM
+    };
+    if (idx < 0 || idx > 6) return DDC_FEATURE_BRIGHTNESS;
+    return feats[idx];
+}
+
+static const char *feature_short_name(int feat) {
+    switch (feat) {
+        case DDC_FEATURE_CONTRAST:  return "Contrast";
+        case DDC_FEATURE_VOLUME:    return "Volume";
+        case DDC_FEATURE_RED:       return "Red Gain";
+        case DDC_FEATURE_GREEN:     return "Green Gain";
+        case DDC_FEATURE_BLUE:      return "Blue Gain";
+        case DDC_FEATURE_GAMMA_DIM: return "Software Dim";
+        default:                    return "Brightness";
+    }
+}
+
 static void rebuild_sliders_filters_page(double pageW, double *outH) {
     double padX = 20.0;
     double y = 16.0;
@@ -5392,33 +5763,89 @@ static void rebuild_sliders_filters_page(double pageW, double *outH) {
     KnownMonitorView known[MAX_KNOWN_MONITORS];
     int knownCount = brightness_get_known_monitors(known, MAX_KNOWN_MONITORS);
 
-    id h1 = make_label("Menu Bar Sliders & Display Filters", CGRectMake(padX, y, 360, 22), 15.0, AK_FONT_SEMIBOLD,
+    /* Section 1: Menu Bar Sliders */
+    id h1 = make_label("Menu Bar Sliders", CGRectMake(padX, y, 260, 22), 15.0, AK_FONT_SEMIBOLD,
                        msg0(C("NSColor"), "labelColor"));
     vmsg1_id(g_docView, "addSubview:", h1);
     vmsg0(h1, "release");
+
+    id addSlBtn = make_button("+ Add Slider", CGRectMake(padX + colW - 266, y - 3, 122, 26), 601, "onAddMenuSliderClicked:");
+    vmsg1_uint(addSlBtn, "setAutoresizingMask:", AK_ViewMinXMargin);
+    vmsg1_id(g_docView, "addSubview:", addSlBtn);
+    vmsg0(addSlBtn, "release");
 
     id refBtn = make_button("Refresh Displays", CGRectMake(padX + colW - 134, y - 3, 134, 26), 101, "onRefreshClicked:");
     vmsg1_uint(refBtn, "setAutoresizingMask:", AK_ViewMinXMargin);
     vmsg1_id(g_docView, "addSubview:", refBtn);
     vmsg0(refBtn, "release");
-    y += 24.0;
-
-    id sub = make_label("Choose which sliders appear in the menu bar popout and set per-display GPU gamma LUT filters (0% idle CPU).",
-                        CGRectMake(padX, y, colW, 18), 11.5, AK_FONT_REGULAR,
-                        msg0(C("NSColor"), "secondaryLabelColor"));
-    vmsg1_id(g_docView, "addSubview:", sub);
-    vmsg0(sub, "release");
     y += 26.0;
 
-    static const struct { uint32_t bit; const char *title; bool ddc_only; } slOpts[] = {
-        { SLIDER_BRIGHTNESS, "Brightness",    false },
-        { SLIDER_CONTRAST,   "Contrast",      true  },
-        { SLIDER_VOLUME,     "Volume",        true  },
-        { SLIDER_RED,        "Red",           true  },
-        { SLIDER_GREEN,      "Green",         true  },
-        { SLIDER_BLUE,       "Blue",          true  },
-        { SLIDER_GAMMA_DIM,  "Software Dim",  false }
-    };
+    id defChk = make_checkbox("Include default Brightness slider for each connected display",
+                              CGRectMake(padX, y, colW, 20), TAG_SL_DEFAULT_CHK,
+                              snap.show_default_brightness_sliders, "onDefaultBriSlidersChanged:");
+    vmsg1_id(g_docView, "addSubview:", defChk);
+    vmsg0(defChk, "release");
+    y += 26.0;
+
+    if (snap.menu_slider_count == 0) {
+        id emp = make_label("No custom sliders added. Click '+ Add Slider' to add Contrast, Volume, RGB, Software Dim, or extra sliders per monitor.",
+                            CGRectMake(padX, y, colW, 18), 11.5, AK_FONT_REGULAR,
+                            msg0(C("NSColor"), "secondaryLabelColor"));
+        vmsg1_id(g_docView, "addSubview:", emp);
+        vmsg0(emp, "release");
+        y += 26.0;
+    } else {
+        static const char *const slNames[] = {
+            "Brightness", "Contrast", "Volume", "Red Gain", "Green Gain", "Blue Gain", "Software Dim"
+        };
+        for (int i = 0; i < snap.menu_slider_count && i < MAX_MENU_SLIDER_RULES; i++) {
+            const MenuSliderRule *mr = &snap.menu_sliders[i];
+            UiSchedCard *sc = &g_uiMenuSliders[g_uiMenuSliderCount++];
+            memset(sc, 0, sizeof(*sc));
+            copy_str(sc->id, sizeof(sc->id), mr->id);
+
+            id card = msg1_rect(msg0(C("NSBox"), "alloc"), "initWithFrame:", CGRectMake(padX, y, colW, 42));
+            vmsg1_uint(card, "setBoxType:", AK_BoxCustom);
+            vmsg1_uint(card, "setTitlePosition:", AK_NoTitle);
+            vmsg1_dbl(card, "setCornerRadius:", 8.0);
+            vmsg1_dbl(card, "setBorderWidth:", 1.0);
+            vmsg1_id(card, "setBorderColor:", msg0(C("NSColor"), "separatorColor"));
+            vmsg1_id(card, "setFillColor:", msg0(C("NSColor"), "controlBackgroundColor"));
+            vmsg1_uint(card, "setAutoresizingMask:", AK_ViewWidthSizable);
+
+            id mLbl = make_label("Monitor:", CGRectMake(12, 12, 54, 17), 11.5, AK_FONT_REGULAR,
+                                 msg0(C("NSColor"), "secondaryLabelColor"));
+            vmsg1_id(card, "addSubview:", mLbl); vmsg0(mLbl, "release");
+
+            sc->targetPop = make_popup(CGRectMake(68, 8, 225, 25), TAG_MSL_TARGET_BASE + i, "onMenuSliderTargetChanged:");
+            populate_target_popup_generic(sc->targetPop, sc->target_ids, &sc->target_count,
+                                          known, knownCount, mr->target_monitor_id);
+            vmsg1_id(card, "addSubview:", sc->targetPop); vmsg0(sc->targetPop, "release");
+
+            id cLbl = make_label("Control:", CGRectMake(305, 12, 50, 17), 11.5, AK_FONT_REGULAR,
+                                 msg0(C("NSColor"), "secondaryLabelColor"));
+            vmsg1_id(card, "addSubview:", cLbl); vmsg0(cLbl, "release");
+
+            id fPop = make_popup(CGRectMake(357, 8, 155, 25), TAG_MSL_FEAT_BASE + i, "onMenuSliderFeatureChanged:");
+            for (int f = 0; f < 7; f++) vmsg1_id(fPop, "addItemWithTitle:", ns_str(slNames[f]));
+            vmsg1_int(fPop, "selectItemAtIndex:", feature_to_slider_pop_idx(mr->feature));
+            vmsg1_id(card, "addSubview:", fPop); vmsg0(fPop, "release");
+
+            id delB = make_button("Delete", CGRectMake(colW - 78, 9, 66, 24), TAG_MSL_DEL_BASE + i, "onDeleteMenuSlider:");
+            vmsg1_uint(delB, "setAutoresizingMask:", AK_ViewMinXMargin);
+            vmsg1_id(card, "addSubview:", delB); vmsg0(delB, "release");
+
+            vmsg1_id(g_docView, "addSubview:", card); vmsg0(card, "release");
+            y += 48.0;
+        }
+    }
+
+    y += 10.0;
+    /* Section 2: Per-Display Gamma Filter */
+    id hF = make_label("Per-Display Gamma Filters", CGRectMake(padX, y, colW, 20), 14.0, AK_FONT_SEMIBOLD,
+                       msg0(C("NSColor"), "labelColor"));
+    vmsg1_id(g_docView, "addSubview:", hF); vmsg0(hF, "release");
+    y += 24.0;
 
     for (int i = 0; i < knownCount && i < MAX_KNOWN_MONITORS; i++) {
         const KnownMonitorView *m = &known[i];
@@ -5427,8 +5854,7 @@ static void rebuild_sliders_filters_page(double pageW, double *outH) {
         copy_str(row->hardware_id, sizeof(row->hardware_id), m->hardware_id);
         row->is_connected = m->is_connected;
 
-        double cardH = 88.0;
-        id card = msg1_rect(msg0(C("NSBox"), "alloc"), "initWithFrame:", CGRectMake(padX, y, colW, cardH));
+        id card = msg1_rect(msg0(C("NSBox"), "alloc"), "initWithFrame:", CGRectMake(padX, y, colW, 42));
         vmsg1_uint(card, "setBoxType:", AK_BoxCustom);
         vmsg1_uint(card, "setTitlePosition:", AK_NoTitle);
         vmsg1_dbl(card, "setCornerRadius:", 8.0);
@@ -5439,57 +5865,96 @@ static void rebuild_sliders_filters_page(double pageW, double *outH) {
 
         char tbuf[192];
         snprintf(tbuf, sizeof(tbuf), "%s%s", m->display_name, m->is_connected ? "" : " (Offline)");
-        id nLbl = make_label(tbuf, CGRectMake(12, 10, 260, 18), 13.0, AK_FONT_SEMIBOLD,
+        id nLbl = make_label(tbuf, CGRectMake(12, 12, colW - 230, 18), 12.5, AK_FONT_MEDIUM,
                              msg0(C("NSColor"), m->is_connected ? "labelColor" : "secondaryLabelColor"));
-        vmsg1_id(card, "addSubview:", nLbl);
-        vmsg0(nLbl, "release");
+        vmsg1_id(card, "addSubview:", nLbl); vmsg0(nLbl, "release");
 
-        id fLbl = make_label("Color Filter:", CGRectMake(colW - 268, 11, 78, 17), 11.5, AK_FONT_REGULAR,
-                             msg0(C("NSColor"), "secondaryLabelColor"));
-        vmsg1_uint(fLbl, "setAutoresizingMask:", AK_ViewMinXMargin);
-        vmsg1_id(card, "addSubview:", fLbl);
-        vmsg0(fLbl, "release");
-
-        id fPop = make_popup(CGRectMake(colW - 188, 6, 176, 25), TAG_SL_FILTER_BASE + i, "onMonitorFilterChanged:");
-        for (int fm = 0; fm < GAMMA_FILTER_COUNT; fm++) {
-            vmsg1_id(fPop, "addItemWithTitle:", ns_str(gamma_filter_name(fm)));
-        }
-        int fsel = (m->gamma_filter >= 0 && m->gamma_filter < GAMMA_FILTER_COUNT) ? m->gamma_filter : 0;
-        vmsg1_int(fPop, "selectItemAtIndex:", fsel);
+        id fPop = make_popup(CGRectMake(colW - 208, 8, 196, 25), TAG_SL_FILTER_BASE + i, "onMonitorFilterChanged:");
+        add_gamma_popup_items(fPop, NULL, true, &snap);
+        vmsg1_int(fPop, "selectItemAtIndex:", popup_idx_from_gamma_mode(m->gamma_filter, false, true, &snap));
         vmsg1_bool(fPop, "setEnabled:", m->is_connected ? YES : NO);
         vmsg1_uint(fPop, "setAutoresizingMask:", AK_ViewMinXMargin);
-        vmsg1_id(card, "addSubview:", fPop);
-        vmsg0(fPop, "release");
+        vmsg1_id(card, "addSubview:", fPop); vmsg0(fPop, "release");
 
-        double cx = 12.0;
-        double cy = 42.0;
-        bool nativeOnly = (m->is_internal || m->uses_display_services);
-        for (int b = 0; b < 7; b++) {
-            if (b == 5 && cx + 100.0 > colW - 12.0) { cx = 12.0; cy = 64.0; }
-            double w = (b == 6) ? 108.0 : ((b == 0) ? 90.0 : 78.0);
-            if (cx + w > colW - 10.0) { cx = 12.0; cy += 22.0; }
-            bool checked = (m->enabled_sliders & slOpts[b].bit) != 0;
-            id chk = make_checkbox(slOpts[b].title, CGRectMake(cx, cy, w, 20),
-                                   TAG_SL_CHK_BASE + i * 8 + b, checked, "onSliderToggleChanged:");
-            if (nativeOnly && slOpts[b].ddc_only) {
-                vmsg1_bool(chk, "setEnabled:", NO);
-                vmsg1_id(chk, "setToolTip:", ns_str("DDC/CI controls are only available on external DDC displays."));
-            }
-            vmsg1_id(card, "addSubview:", chk);
-            vmsg0(chk, "release");
-            cx += w + 4.0;
-        }
-
-        vmsg1_id(g_docView, "addSubview:", card);
-        vmsg0(card, "release");
-        y += cardH + 10.0;
+        vmsg1_id(g_docView, "addSubview:", card); vmsg0(card, "release");
+        y += 48.0;
     }
 
-    y += 8.0;
+    y += 10.0;
+    /* Section 3: Custom Gamma Filters */
+    id hC = make_label("Custom Gamma Filters", CGRectMake(padX, y, 260, 20), 14.0, AK_FONT_SEMIBOLD,
+                       msg0(C("NSColor"), "labelColor"));
+    vmsg1_id(g_docView, "addSubview:", hC); vmsg0(hC, "release");
+
+    id addG = make_button("+ Add Gamma Filter", CGRectMake(padX + colW - 154, y - 3, 154, 26), 602, "onAddCustomGammaClicked:");
+    vmsg1_uint(addG, "setAutoresizingMask:", AK_ViewMinXMargin);
+    vmsg1_id(g_docView, "addSubview:", addG); vmsg0(addG, "release");
+    y += 26.0;
+
+    if (snap.custom_gamma_count == 0) {
+        id emp = make_label("No custom gamma filters yet. Build custom R/G/B %, gamma exponent (50-300%), and invert curves.",
+                            CGRectMake(padX, y, colW, 18), 11.5, AK_FONT_REGULAR,
+                            msg0(C("NSColor"), "secondaryLabelColor"));
+        vmsg1_id(g_docView, "addSubview:", emp); vmsg0(emp, "release");
+        y += 24.0;
+    } else {
+        for (int i = 0; i < snap.custom_gamma_count && i < MAX_CUSTOM_GAMMA_FILTERS; i++) {
+            const CustomGammaFilter *f = &snap.custom_gammas[i];
+            copy_str(g_uiCustomGammaIds[g_uiCustomGammaCount++], 64, f->id);
+
+            id card = msg1_rect(msg0(C("NSBox"), "alloc"), "initWithFrame:", CGRectMake(padX, y, colW, 44));
+            vmsg1_uint(card, "setBoxType:", AK_BoxCustom);
+            vmsg1_uint(card, "setTitlePosition:", AK_NoTitle);
+            vmsg1_dbl(card, "setCornerRadius:", 8.0);
+            vmsg1_dbl(card, "setBorderWidth:", 1.0);
+            vmsg1_id(card, "setBorderColor:", msg0(C("NSColor"), "separatorColor"));
+            vmsg1_id(card, "setFillColor:", msg0(C("NSColor"), "controlBackgroundColor"));
+            vmsg1_uint(card, "setAutoresizingMask:", AK_ViewWidthSizable);
+
+            id nf = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(10, 11, 130, 22));
+            vmsg1_bool(nf, "setEditable:", YES); vmsg1_bool(nf, "setBezeled:", YES); vmsg1_bool(nf, "setDrawsBackground:", YES);
+            vmsg1_id(nf, "setStringValue:", ns_str(f->name));
+            vmsg1_int(nf, "setTag:", TAG_CG_NAME_BASE + i);
+            vmsg1_id(nf, "setDelegate:", g_uiTarget);
+            vmsg1_id(card, "addSubview:", nf); vmsg0(nf, "release");
+
+            const char *lbls[] = { "R:", "G:", "B:", "γ%:" };
+            const int vals[] = { f->red_pct, f->green_pct, f->blue_pct, f->gamma_x100 };
+            const long tags[] = { TAG_CG_R_BASE + i, TAG_CG_G_BASE + i, TAG_CG_B_BASE + i, TAG_CG_GAMMA_BASE + i };
+            double x = 148.0;
+            for (int k = 0; k < 4; k++) {
+                id l = make_label(lbls[k], CGRectMake(x, 14, (k == 3) ? 24 : 16, 16), 11.0, AK_FONT_REGULAR,
+                                  msg0(C("NSColor"), "secondaryLabelColor"));
+                vmsg1_id(card, "addSubview:", l); vmsg0(l, "release");
+                x += (k == 3) ? 24.0 : 16.0;
+                char vb[16]; snprintf(vb, sizeof(vb), "%d", vals[k]);
+                id vf = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(x, 11, 40, 22));
+                vmsg1_bool(vf, "setEditable:", YES); vmsg1_bool(vf, "setBezeled:", YES); vmsg1_bool(vf, "setDrawsBackground:", YES);
+                vmsg1_id(vf, "setStringValue:", ns_str(vb));
+                vmsg1_int(vf, "setAlignment:", AK_AlignRight);
+                vmsg1_int(vf, "setTag:", tags[k]);
+                vmsg1_id(vf, "setDelegate:", g_uiTarget);
+                vmsg1_id(card, "addSubview:", vf); vmsg0(vf, "release");
+                x += 48.0;
+            }
+
+            id inv = make_checkbox("Invert", CGRectMake(x, 12, 62, 20), TAG_CG_INV_BASE + i, f->invert, "onCustomGammaInvert:");
+            vmsg1_id(card, "addSubview:", inv); vmsg0(inv, "release");
+
+            id delB = make_button("Delete", CGRectMake(colW - 76, 10, 66, 24), TAG_CG_DEL_BASE + i, "onDeleteCustomGamma:");
+            vmsg1_uint(delB, "setAutoresizingMask:", AK_ViewMinXMargin);
+            vmsg1_id(card, "addSubview:", delB); vmsg0(delB, "release");
+
+            vmsg1_id(g_docView, "addSubview:", card); vmsg0(card, "release");
+            y += 50.0;
+        }
+    }
+
+    y += 10.0;
+    /* Section 4: Optional macOS System Color Filters */
     id h2 = make_label("Optional macOS System Color Filters", CGRectMake(padX, y, colW, 20), 14.0, AK_FONT_SEMIBOLD,
                        msg0(C("NSColor"), "labelColor"));
-    vmsg1_id(g_docView, "addSubview:", h2);
-    vmsg0(h2, "release");
+    vmsg1_id(g_docView, "addSubview:", h2); vmsg0(h2, "release");
     y += 24.0;
 
     bool avail = sysfilter_is_available();
@@ -5500,48 +5965,44 @@ static void rebuild_sliders_filters_page(double pageW, double *outH) {
         vmsg1_bool(sysChk, "setEnabled:", NO);
         vmsg1_id(sysChk, "setToolTip:", ns_str("UniversalAccess Grayscale API was not found on this macOS version."));
     }
-    vmsg1_id(g_docView, "addSubview:", sysChk);
-    vmsg0(sysChk, "release");
+    vmsg1_id(g_docView, "addSubview:", sysChk); vmsg0(sysChk, "release");
     y += 24.0;
 
-    id sysSub = make_label("Combine macOS Grayscale with Darkroom (Red Invert) for exact luminance-weighted f.lux Darkroom mode.",
+    id sysSub = make_label("Software Dim scales the active gamma curve (including Darkroom & custom filters) down to 10%.",
                            CGRectMake(padX + 20, y, colW - 20, 18), 11.0, AK_FONT_REGULAR,
                            msg0(C("NSColor"), "secondaryLabelColor"));
-    vmsg1_id(g_docView, "addSubview:", sysSub);
-    vmsg0(sysSub, "release");
+    vmsg1_id(g_docView, "addSubview:", sysSub); vmsg0(sysSub, "release");
     y += 30.0;
 
     *outH = y;
 }
 
-static void populate_running_apps_popup(UiPresetCard *pc) {
-    if (!pc || !pc->runningPop) return;
-    vmsg0(pc->runningPop, "removeAllItems");
-    pc->run_count = 0;
-    vmsg1_id(pc->runningPop, "addItemWithTitle:", ns_str("Running..."));
+static void format_opt_pct(int v, char *out, size_t cap) {
+    if (v < 0) out[0] = '\0';
+    else snprintf(out, cap, "%d", v);
+}
+
+static void populate_running_apps_for_trigger(UiTriggerRow *tr) {
+    if (!tr || !tr->runningPop) return;
+    vmsg0(tr->runningPop, "removeAllItems");
+    tr->run_count = 0;
+    vmsg1_id(tr->runningPop, "addItemWithTitle:", ns_str("Running..."));
 
     id ws = msg0(C("NSWorkspace"), "sharedWorkspace");
     id apps = ws ? msg0(ws, "runningApplications") : nil;
     unsigned long n = apps ? umsg0(apps, "count") : 0;
-    for (unsigned long i = 0; i < n && pc->run_count < 64; i++) {
+    for (unsigned long i = 0; i < n && tr->run_count < 64; i++) {
         id ra = ((id (*)(id, SEL, unsigned long))(void *)objc_msgSend)(apps, S("objectAtIndex:"), i);
-        if (!ra) continue;
-        /* activationPolicy == 0 (NSApplicationActivationPolicyRegular) */
-        if (imsg0(ra, "activationPolicy") != 0) continue;
+        if (!ra || imsg0(ra, "activationPolicy") != 0) continue;
         const char *bid = ns_utf8(msg0(ra, "bundleIdentifier"));
         const char *name = ns_utf8(msg0(ra, "localizedName"));
         if (!bid || !*bid) continue;
-        int idx = pc->run_count++;
-        copy_str(pc->run_bundles[idx], sizeof(pc->run_bundles[idx]), bid);
-        copy_str(pc->run_names[idx], sizeof(pc->run_names[idx]), (name && *name) ? name : bid);
-        vmsg1_id(pc->runningPop, "addItemWithTitle:", ns_str(pc->run_names[idx]));
+        int idx = tr->run_count++;
+        copy_str(tr->run_bundles[idx], 128, bid);
+        copy_str(tr->run_names[idx], 128, (name && *name) ? name : bid);
+        vmsg1_id(tr->runningPop, "addItemWithTitle:", ns_str(tr->run_names[idx]));
     }
-    vmsg1_int(pc->runningPop, "selectItemAtIndex:", 0);
-}
-
-static void format_opt_pct(int v, char *out, size_t cap) {
-    if (v < 0) out[0] = '\0';
-    else snprintf(out, cap, "%d", v);
+    vmsg1_int(tr->runningPop, "selectItemAtIndex:", 0);
 }
 
 static void rebuild_presets_schedules_page(double pageW, double *outH) {
@@ -5557,31 +6018,27 @@ static void rebuild_presets_schedules_page(double pageW, double *outH) {
     KnownMonitorView known[MAX_KNOWN_MONITORS];
     int knownCount = brightness_get_known_monitors(known, MAX_KNOWN_MONITORS);
 
-    /* Section A: App-Based Presets */
-    id h1 = make_label("App-Based Presets", CGRectMake(padX, y, 260, 22), 15.0, AK_FONT_SEMIBOLD,
+    /* Section A: Presets */
+    id h1 = make_label("Presets", CGRectMake(padX, y, 260, 22), 15.0, AK_FONT_SEMIBOLD,
                        msg0(C("NSColor"), "labelColor"));
-    vmsg1_id(g_docView, "addSubview:", h1);
-    vmsg0(h1, "release");
+    vmsg1_id(g_docView, "addSubview:", h1); vmsg0(h1, "release");
 
     id addP = make_button("+ Add Preset", CGRectMake(padX + colW - 122, y - 3, 122, 26), 401, "onAddPresetClicked:");
     vmsg1_uint(addP, "setAutoresizingMask:", AK_ViewMinXMargin);
-    vmsg1_id(g_docView, "addSubview:", addP);
-    vmsg0(addP, "release");
+    vmsg1_id(g_docView, "addSubview:", addP); vmsg0(addP, "release");
     y += 24.0;
 
-    id s1 = make_label("Automatically apply display settings (and optionally pause Night Shift) when an app becomes frontmost.",
+    id s1 = make_label("Define reusable display configurations, then attach triggers below (app switch or time schedule).",
                        CGRectMake(padX, y, colW, 18), 11.5, AK_FONT_REGULAR,
                        msg0(C("NSColor"), "secondaryLabelColor"));
-    vmsg1_id(g_docView, "addSubview:", s1);
-    vmsg0(s1, "release");
+    vmsg1_id(g_docView, "addSubview:", s1); vmsg0(s1, "release");
     y += 24.0;
 
     if (snap.app_preset_count == 0) {
-        id emp = make_label("No app presets yet. Click '+ Add Preset' and use Browse... or Running... to pick an app.",
+        id emp = make_label("No presets yet. Click '+ Add Preset' to create one.",
                             CGRectMake(padX, y, colW, 20), 12.0, AK_FONT_REGULAR,
                             msg0(C("NSColor"), "secondaryLabelColor"));
-        vmsg1_id(g_docView, "addSubview:", emp);
-        vmsg0(emp, "release");
+        vmsg1_id(g_docView, "addSubview:", emp); vmsg0(emp, "release");
         y += 28.0;
     } else {
         for (int i = 0; i < snap.app_preset_count && i < MAX_APP_PRESETS; i++) {
@@ -5589,150 +6046,6 @@ static void rebuild_presets_schedules_page(double pageW, double *outH) {
             UiPresetCard *pc = &g_uiPresets[g_uiPresetCount++];
             memset(pc, 0, sizeof(*pc));
             copy_str(pc->id, sizeof(pc->id), p->id);
-
-            double cardH = 104.0;
-            id card = msg1_rect(msg0(C("NSBox"), "alloc"), "initWithFrame:", CGRectMake(padX, y, colW, cardH));
-            vmsg1_uint(card, "setBoxType:", AK_BoxCustom);
-            vmsg1_uint(card, "setTitlePosition:", AK_NoTitle);
-            vmsg1_dbl(card, "setCornerRadius:", 8.0);
-            vmsg1_dbl(card, "setBorderWidth:", 1.0);
-            vmsg1_id(card, "setBorderColor:", msg0(C("NSColor"), "separatorColor"));
-            vmsg1_id(card, "setFillColor:", msg0(C("NSColor"), "controlBackgroundColor"));
-            vmsg1_uint(card, "setAutoresizingMask:", AK_ViewWidthSizable);
-
-            /* Row 1: App picker + Enable + Delete */
-            char appTxt[256];
-            if (p->app_name[0] && p->bundle_id[0]) snprintf(appTxt, sizeof(appTxt), "%s (%s)", p->app_name, p->bundle_id);
-            else if (p->bundle_id[0]) copy_str(appTxt, sizeof(appTxt), p->bundle_id);
-            else copy_str(appTxt, sizeof(appTxt), "No app selected");
-            pc->appLbl = make_label(appTxt, CGRectMake(12, 11, 210, 17), 12.0, AK_FONT_SEMIBOLD,
-                                    msg0(C("NSColor"), p->bundle_id[0] ? "labelColor" : "secondaryLabelColor"));
-            vmsg1_id(card, "addSubview:", pc->appLbl);
-            vmsg0(pc->appLbl, "release");
-
-            id brw = make_button("Browse...", CGRectMake(228, 7, 82, 24), TAG_PR_BROWSE_BASE + i, "onPresetBrowse:");
-            vmsg1_id(card, "addSubview:", brw);
-            vmsg0(brw, "release");
-
-            pc->runningPop = make_popup(CGRectMake(316, 7, 130, 25), TAG_PR_RUNNING_BASE + i, "onPresetRunning:");
-            populate_running_apps_popup(pc);
-            vmsg1_id(card, "addSubview:", pc->runningPop);
-            vmsg0(pc->runningPop, "release");
-
-            id enChk = make_checkbox("Enabled", CGRectMake(colW - 156, 9, 72, 20), TAG_PR_ENABLE_BASE + i,
-                                     p->enabled, "onPresetEnable:");
-            vmsg1_uint(enChk, "setAutoresizingMask:", AK_ViewMinXMargin);
-            vmsg1_id(card, "addSubview:", enChk);
-            vmsg0(enChk, "release");
-
-            id delB = make_button("Delete", CGRectMake(colW - 78, 7, 66, 24), TAG_PR_DEL_BASE + i, "onPresetDelete:");
-            vmsg1_uint(delB, "setAutoresizingMask:", AK_ViewMinXMargin);
-            vmsg1_id(card, "addSubview:", delB);
-            vmsg0(delB, "release");
-
-            /* Row 2: Target Monitor + Gamma Filter */
-            id tL = make_label("Monitor:", CGRectMake(12, 41, 54, 17), 11.5, AK_FONT_REGULAR,
-                               msg0(C("NSColor"), "secondaryLabelColor"));
-            vmsg1_id(card, "addSubview:", tL);
-            vmsg0(tL, "release");
-
-            pc->targetPop = make_popup(CGRectMake(68, 37, 230, 25), TAG_PR_TARGET_BASE + i, "onPresetTarget:");
-            populate_target_popup_generic(pc->targetPop, pc->target_ids, &pc->target_count,
-                                          known, knownCount, p->target_monitor_id);
-            vmsg1_id(card, "addSubview:", pc->targetPop);
-            vmsg0(pc->targetPop, "release");
-
-            id gL = make_label("Filter:", CGRectMake(312, 41, 40, 17), 11.5, AK_FONT_REGULAR,
-                               msg0(C("NSColor"), "secondaryLabelColor"));
-            vmsg1_id(card, "addSubview:", gL);
-            vmsg0(gL, "release");
-
-            id gPop = make_popup(CGRectMake(354, 37, 170, 25), TAG_PR_GAMMA_BASE + i, "onPresetGamma:");
-            vmsg1_id(gPop, "addItemWithTitle:", ns_str("Unchanged"));
-            for (int fm = 0; fm < GAMMA_FILTER_COUNT; fm++) {
-                vmsg1_id(gPop, "addItemWithTitle:", ns_str(gamma_filter_name(fm)));
-            }
-            vmsg1_int(gPop, "selectItemAtIndex:", (p->gamma_filter >= 0) ? (p->gamma_filter + 1) : 0);
-            vmsg1_id(card, "addSubview:", gPop);
-            vmsg0(gPop, "release");
-
-            /* Row 3: Bri%, Con%, Pause Night Shift */
-            char bbuf[16], cbuf[16];
-            format_opt_pct(p->brightness, bbuf, sizeof(bbuf));
-            format_opt_pct(p->contrast, cbuf, sizeof(cbuf));
-
-            id bL = make_label("Bri %:", CGRectMake(12, 73, 42, 17), 11.5, AK_FONT_REGULAR,
-                               msg0(C("NSColor"), "secondaryLabelColor"));
-            vmsg1_id(card, "addSubview:", bL);
-            vmsg0(bL, "release");
-            id bF = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(56, 70, 56, 22));
-            vmsg1_bool(bF, "setEditable:", YES); vmsg1_bool(bF, "setBezeled:", YES); vmsg1_bool(bF, "setDrawsBackground:", YES);
-            vmsg1_id(bF, "setPlaceholderString:", ns_str("--"));
-            vmsg1_id(bF, "setStringValue:", ns_str(bbuf));
-            vmsg1_int(bF, "setAlignment:", AK_AlignRight);
-            vmsg1_int(bF, "setTag:", TAG_PR_BRI_BASE + i);
-            vmsg1_id(bF, "setDelegate:", g_uiTarget);
-            vmsg1_id(card, "addSubview:", bF);
-            vmsg0(bF, "release");
-
-            id cL = make_label("Con %:", CGRectMake(126, 73, 46, 17), 11.5, AK_FONT_REGULAR,
-                               msg0(C("NSColor"), "secondaryLabelColor"));
-            vmsg1_id(card, "addSubview:", cL);
-            vmsg0(cL, "release");
-            id cF = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(174, 70, 56, 22));
-            vmsg1_bool(cF, "setEditable:", YES); vmsg1_bool(cF, "setBezeled:", YES); vmsg1_bool(cF, "setDrawsBackground:", YES);
-            vmsg1_id(cF, "setPlaceholderString:", ns_str("--"));
-            vmsg1_id(cF, "setStringValue:", ns_str(cbuf));
-            vmsg1_int(cF, "setAlignment:", AK_AlignRight);
-            vmsg1_int(cF, "setTag:", TAG_PR_CON_BASE + i);
-            vmsg1_id(cF, "setDelegate:", g_uiTarget);
-            vmsg1_id(card, "addSubview:", cF);
-            vmsg0(cF, "release");
-
-            id nsChk = make_checkbox("Pause Night Shift while active", CGRectMake(250, 71, 230, 20),
-                                     TAG_PR_NS_BASE + i, p->disable_night_shift, "onPresetNightShift:");
-            vmsg1_id(card, "addSubview:", nsChk);
-            vmsg0(nsChk, "release");
-
-            vmsg1_id(g_docView, "addSubview:", card);
-            vmsg0(card, "release");
-            y += cardH + 10.0;
-        }
-    }
-
-    y += 12.0;
-    /* Section B: DDC Schedules */
-    id h2 = make_label("DDC Schedules", CGRectMake(padX, y, 260, 22), 15.0, AK_FONT_SEMIBOLD,
-                       msg0(C("NSColor"), "labelColor"));
-    vmsg1_id(g_docView, "addSubview:", h2);
-    vmsg0(h2, "release");
-
-    id addS = make_button("+ Add Schedule", CGRectMake(padX + colW - 134, y - 3, 134, 26), 402, "onAddScheduleClicked:");
-    vmsg1_uint(addS, "setAutoresizingMask:", AK_ViewMinXMargin);
-    vmsg1_id(g_docView, "addSubview:", addS);
-    vmsg0(addS, "release");
-    y += 24.0;
-
-    id s2 = make_label("Trigger monitor brightness, contrast, or gamma filters at a specific time (24h HH:MM, zero polling).",
-                       CGRectMake(padX, y, colW, 18), 11.5, AK_FONT_REGULAR,
-                       msg0(C("NSColor"), "secondaryLabelColor"));
-    vmsg1_id(g_docView, "addSubview:", s2);
-    vmsg0(s2, "release");
-    y += 24.0;
-
-    if (snap.schedule_count == 0) {
-        id emp = make_label("No schedules configured. Click '+ Add Schedule' to dim external monitors automatically.",
-                            CGRectMake(padX, y, colW, 20), 12.0, AK_FONT_REGULAR,
-                            msg0(C("NSColor"), "secondaryLabelColor"));
-        vmsg1_id(g_docView, "addSubview:", emp);
-        vmsg0(emp, "release");
-        y += 28.0;
-    } else {
-        for (int i = 0; i < snap.schedule_count && i < MAX_SCHEDULE_RULES; i++) {
-            const DdcScheduleRule *sc = &snap.schedules[i];
-            UiSchedCard *scc = &g_uiScheds[g_uiSchedCount++];
-            memset(scc, 0, sizeof(*scc));
-            copy_str(scc->id, sizeof(scc->id), sc->id);
 
             double cardH = 74.0;
             id card = msg1_rect(msg0(C("NSBox"), "alloc"), "initWithFrame:", CGRectMake(padX, y, colW, cardH));
@@ -5744,91 +6057,321 @@ static void rebuild_presets_schedules_page(double pageW, double *outH) {
             vmsg1_id(card, "setFillColor:", msg0(C("NSColor"), "controlBackgroundColor"));
             vmsg1_uint(card, "setAutoresizingMask:", AK_ViewWidthSizable);
 
-            id tmL = make_label("Time:", CGRectMake(12, 12, 38, 17), 11.5, AK_FONT_REGULAR,
-                                msg0(C("NSColor"), "secondaryLabelColor"));
-            vmsg1_id(card, "addSubview:", tmL);
-            vmsg0(tmL, "release");
+            /* Row 1: Name, Monitor, Filter, Enable, Delete */
+            id nF = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(12, 9, 130, 22));
+            vmsg1_bool(nF, "setEditable:", YES); vmsg1_bool(nF, "setBezeled:", YES); vmsg1_bool(nF, "setDrawsBackground:", YES);
+            vmsg1_id(nF, "setPlaceholderString:", ns_str("Preset name"));
+            const char *pname = p->app_name[0] ? p->app_name : (p->bundle_id[0] ? p->bundle_id : "");
+            vmsg1_id(nF, "setStringValue:", ns_str(pname));
+            vmsg1_int(nF, "setTag:", TAG_PR_NAME_BASE + i);
+            vmsg1_id(nF, "setDelegate:", g_uiTarget);
+            vmsg1_id(card, "addSubview:", nF); vmsg0(nF, "release");
 
-            char tbuf[16];
-            snprintf(tbuf, sizeof(tbuf), "%02d:%02d", sc->hour, sc->minute);
-            id tmF = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(52, 9, 58, 22));
-            vmsg1_bool(tmF, "setEditable:", YES); vmsg1_bool(tmF, "setBezeled:", YES); vmsg1_bool(tmF, "setDrawsBackground:", YES);
-            vmsg1_id(tmF, "setStringValue:", ns_str(tbuf));
-            vmsg1_int(tmF, "setAlignment:", AK_AlignCenter);
-            vmsg1_int(tmF, "setTag:", TAG_SC_TIME_BASE + i);
-            vmsg1_id(tmF, "setDelegate:", g_uiTarget);
-            vmsg1_id(card, "addSubview:", tmF);
-            vmsg0(tmF, "release");
+            pc->targetPop = make_popup(CGRectMake(150, 7, 175, 25), TAG_PR_TARGET_BASE + i, "onPresetTarget:");
+            populate_target_popup_generic(pc->targetPop, pc->target_ids, &pc->target_count,
+                                          known, knownCount, p->target_monitor_id);
+            vmsg1_id(card, "addSubview:", pc->targetPop); vmsg0(pc->targetPop, "release");
 
-            scc->targetPop = make_popup(CGRectMake(122, 7, 250, 25), TAG_SC_TARGET_BASE + i, "onSchedTarget:");
-            populate_target_popup_generic(scc->targetPop, scc->target_ids, &scc->target_count,
-                                          known, knownCount, sc->target_monitor_id);
-            vmsg1_id(card, "addSubview:", scc->targetPop);
-            vmsg0(scc->targetPop, "release");
+            id gPop = make_popup(CGRectMake(332, 7, 165, 25), TAG_PR_GAMMA_BASE + i, "onPresetGamma:");
+            add_gamma_popup_items(gPop, "Filter: Unchanged", true, &snap);
+            vmsg1_int(gPop, "selectItemAtIndex:", popup_idx_from_gamma_mode(p->gamma_filter, true, true, &snap));
+            vmsg1_id(card, "addSubview:", gPop); vmsg0(gPop, "release");
 
-            id enChk = make_checkbox("Enabled", CGRectMake(colW - 156, 10, 72, 20), TAG_SC_ENABLE_BASE + i,
-                                     sc->enabled, "onSchedEnable:");
+            id enChk = make_checkbox("On", CGRectMake(colW - 122, 10, 42, 20), TAG_PR_ENABLE_BASE + i,
+                                     p->enabled, "onPresetEnable:");
             vmsg1_uint(enChk, "setAutoresizingMask:", AK_ViewMinXMargin);
-            vmsg1_id(card, "addSubview:", enChk);
-            vmsg0(enChk, "release");
+            vmsg1_id(card, "addSubview:", enChk); vmsg0(enChk, "release");
 
-            id delB = make_button("Delete", CGRectMake(colW - 78, 8, 66, 24), TAG_SC_DEL_BASE + i, "onSchedDelete:");
+            id delB = make_button("Delete", CGRectMake(colW - 76, 8, 66, 24), TAG_PR_DEL_BASE + i, "onPresetDelete:");
             vmsg1_uint(delB, "setAutoresizingMask:", AK_ViewMinXMargin);
-            vmsg1_id(card, "addSubview:", delB);
-            vmsg0(delB, "release");
+            vmsg1_id(card, "addSubview:", delB); vmsg0(delB, "release");
 
+            /* Row 2: Bri %, Con %, Pause Night Shift */
             char bbuf[16], cbuf[16];
-            format_opt_pct(sc->brightness, bbuf, sizeof(bbuf));
-            format_opt_pct(sc->contrast, cbuf, sizeof(cbuf));
+            format_opt_pct(p->brightness, bbuf, sizeof(bbuf));
+            format_opt_pct(p->contrast, cbuf, sizeof(cbuf));
 
             id bL = make_label("Bri %:", CGRectMake(12, 43, 42, 17), 11.5, AK_FONT_REGULAR,
                                msg0(C("NSColor"), "secondaryLabelColor"));
-            vmsg1_id(card, "addSubview:", bL);
-            vmsg0(bL, "release");
+            vmsg1_id(card, "addSubview:", bL); vmsg0(bL, "release");
             id bF = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(56, 40, 56, 22));
             vmsg1_bool(bF, "setEditable:", YES); vmsg1_bool(bF, "setBezeled:", YES); vmsg1_bool(bF, "setDrawsBackground:", YES);
             vmsg1_id(bF, "setPlaceholderString:", ns_str("--"));
             vmsg1_id(bF, "setStringValue:", ns_str(bbuf));
             vmsg1_int(bF, "setAlignment:", AK_AlignRight);
-            vmsg1_int(bF, "setTag:", TAG_SC_BRI_BASE + i);
+            vmsg1_int(bF, "setTag:", TAG_PR_BRI_BASE + i);
             vmsg1_id(bF, "setDelegate:", g_uiTarget);
-            vmsg1_id(card, "addSubview:", bF);
-            vmsg0(bF, "release");
+            vmsg1_id(card, "addSubview:", bF); vmsg0(bF, "release");
 
             id cL = make_label("Con %:", CGRectMake(126, 43, 46, 17), 11.5, AK_FONT_REGULAR,
                                msg0(C("NSColor"), "secondaryLabelColor"));
-            vmsg1_id(card, "addSubview:", cL);
-            vmsg0(cL, "release");
+            vmsg1_id(card, "addSubview:", cL); vmsg0(cL, "release");
             id cF = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(174, 40, 56, 22));
             vmsg1_bool(cF, "setEditable:", YES); vmsg1_bool(cF, "setBezeled:", YES); vmsg1_bool(cF, "setDrawsBackground:", YES);
             vmsg1_id(cF, "setPlaceholderString:", ns_str("--"));
             vmsg1_id(cF, "setStringValue:", ns_str(cbuf));
             vmsg1_int(cF, "setAlignment:", AK_AlignRight);
-            vmsg1_int(cF, "setTag:", TAG_SC_CON_BASE + i);
+            vmsg1_int(cF, "setTag:", TAG_PR_CON_BASE + i);
             vmsg1_id(cF, "setDelegate:", g_uiTarget);
-            vmsg1_id(card, "addSubview:", cF);
-            vmsg0(cF, "release");
+            vmsg1_id(card, "addSubview:", cF); vmsg0(cF, "release");
 
-            id gL = make_label("Filter:", CGRectMake(248, 43, 40, 17), 11.5, AK_FONT_REGULAR,
-                               msg0(C("NSColor"), "secondaryLabelColor"));
-            vmsg1_id(card, "addSubview:", gL);
-            vmsg0(gL, "release");
-            id gPop = make_popup(CGRectMake(290, 38, 170, 25), TAG_SC_GAMMA_BASE + i, "onSchedGamma:");
-            vmsg1_id(gPop, "addItemWithTitle:", ns_str("Unchanged"));
-            for (int fm = 0; fm < GAMMA_FILTER_COUNT; fm++) {
-                vmsg1_id(gPop, "addItemWithTitle:", ns_str(gamma_filter_name(fm)));
+            id nsChk = make_checkbox("Pause Night Shift while active", CGRectMake(250, 41, 230, 20),
+                                     TAG_PR_NS_BASE + i, p->disable_night_shift, "onPresetNightShift:");
+            vmsg1_id(card, "addSubview:", nsChk); vmsg0(nsChk, "release");
+
+            vmsg1_id(g_docView, "addSubview:", card); vmsg0(card, "release");
+            y += cardH + 8.0;
+        }
+    }
+
+    y += 14.0;
+    /* Section B: Triggers Table */
+    id h2 = make_label("Triggers", CGRectMake(padX, y, 260, 22), 15.0, AK_FONT_SEMIBOLD,
+                       msg0(C("NSColor"), "labelColor"));
+    vmsg1_id(g_docView, "addSubview:", h2); vmsg0(h2, "release");
+
+    id addT = make_button("+ Add Trigger", CGRectMake(padX + colW - 122, y - 3, 122, 26), 403, "onAddTriggerClicked:");
+    vmsg1_uint(addT, "setAutoresizingMask:", AK_ViewMinXMargin);
+    vmsg1_id(g_docView, "addSubview:", addT); vmsg0(addT, "release");
+    y += 24.0;
+
+    if (snap.trigger_count == 0) {
+        id emp = make_label("No triggers yet. Click '+ Add Trigger' to activate a preset by app switch or scheduled time.",
+                            CGRectMake(padX, y, colW, 20), 12.0, AK_FONT_REGULAR,
+                            msg0(C("NSColor"), "secondaryLabelColor"));
+        vmsg1_id(g_docView, "addSubview:", emp); vmsg0(emp, "release");
+        y += 28.0;
+    } else {
+        /* Table header */
+        id th1 = make_label("PRESET", CGRectMake(padX + 10, y, 130, 14), 10.5, AK_FONT_SEMIBOLD, msg0(C("NSColor"), "secondaryLabelColor"));
+        id th2 = make_label("WHEN", CGRectMake(padX + 148, y, 120, 14), 10.5, AK_FONT_SEMIBOLD, msg0(C("NSColor"), "secondaryLabelColor"));
+        id th3 = make_label("CONDITION", CGRectMake(padX + 276, y, 220, 14), 10.5, AK_FONT_SEMIBOLD, msg0(C("NSColor"), "secondaryLabelColor"));
+        vmsg1_id(g_docView, "addSubview:", th1); vmsg0(th1, "release");
+        vmsg1_id(g_docView, "addSubview:", th2); vmsg0(th2, "release");
+        vmsg1_id(g_docView, "addSubview:", th3); vmsg0(th3, "release");
+        y += 18.0;
+
+        for (int i = 0; i < snap.trigger_count && i < MAX_PRESET_TRIGGERS; i++) {
+            const PresetTrigger *t = &snap.triggers[i];
+            UiTriggerRow *tr = &g_uiTriggers[g_uiTriggerCount++];
+            memset(tr, 0, sizeof(*tr));
+            copy_str(tr->id, 64, t->id);
+
+            id row = msg1_rect(msg0(C("NSBox"), "alloc"), "initWithFrame:", CGRectMake(padX, y, colW, 40));
+            vmsg1_uint(row, "setBoxType:", AK_BoxCustom);
+            vmsg1_uint(row, "setTitlePosition:", AK_NoTitle);
+            vmsg1_dbl(row, "setCornerRadius:", 6.0);
+            vmsg1_dbl(row, "setBorderWidth:", 1.0);
+            vmsg1_id(row, "setBorderColor:", msg0(C("NSColor"), "separatorColor"));
+            vmsg1_id(row, "setFillColor:", msg0(C("NSColor"), "controlBackgroundColor"));
+            vmsg1_uint(row, "setAutoresizingMask:", AK_ViewWidthSizable);
+
+            /* Col 1: Preset */
+            id pPop = make_popup(CGRectMake(8, 7, 134, 25), TAG_TR_PRESET_BASE + i, "onTriggerPreset:");
+            if (snap.app_preset_count == 0) {
+                vmsg1_id(pPop, "addItemWithTitle:", ns_str("(No presets)"));
+                vmsg1_bool(pPop, "setEnabled:", NO);
+            } else {
+                int sel = 0;
+                for (int p = 0; p < snap.app_preset_count; p++) {
+                    const AppPresetRule *pr = &snap.app_presets[p];
+                    const char *nm = pr->app_name[0] ? pr->app_name : (pr->bundle_id[0] ? pr->bundle_id : "Preset");
+                    vmsg1_id(pPop, "addItemWithTitle:", ns_str(nm));
+                    if (t->preset_id[0] && strcmp(t->preset_id, pr->id) == 0) sel = p;
+                }
+                vmsg1_int(pPop, "selectItemAtIndex:", sel);
             }
-            vmsg1_int(gPop, "selectItemAtIndex:", (sc->gamma_filter >= 0) ? (sc->gamma_filter + 1) : 0);
-            vmsg1_id(card, "addSubview:", gPop);
-            vmsg0(gPop, "release");
+            vmsg1_id(row, "addSubview:", pPop); vmsg0(pPop, "release");
 
-            vmsg1_id(g_docView, "addSubview:", card);
-            vmsg0(card, "release");
-            y += cardH + 10.0;
+            /* Col 2: Trigger Type */
+            id tyPop = make_popup(CGRectMake(146, 7, 124, 25), TAG_TR_TYPE_BASE + i, "onTriggerType:");
+            vmsg1_id(tyPop, "addItemWithTitle:", ns_str("App Activates"));
+            vmsg1_id(tyPop, "addItemWithTitle:", ns_str("Time (HH:MM)"));
+            vmsg1_int(tyPop, "selectItemAtIndex:", (t->type == 1) ? 1 : 0);
+            vmsg1_id(row, "addSubview:", tyPop); vmsg0(tyPop, "release");
+
+            /* Col 3: Condition */
+            if (t->type == 1) {
+                char tbuf[16];
+                snprintf(tbuf, sizeof(tbuf), "%02d:%02d", t->hour, t->minute);
+                id tmF = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(276, 9, 64, 22));
+                vmsg1_bool(tmF, "setEditable:", YES); vmsg1_bool(tmF, "setBezeled:", YES); vmsg1_bool(tmF, "setDrawsBackground:", YES);
+                vmsg1_id(tmF, "setStringValue:", ns_str(tbuf));
+                vmsg1_int(tmF, "setAlignment:", AK_AlignCenter);
+                vmsg1_int(tmF, "setTag:", TAG_TR_TIME_BASE + i);
+                vmsg1_id(tmF, "setDelegate:", g_uiTarget);
+                vmsg1_id(row, "addSubview:", tmF); vmsg0(tmF, "release");
+
+                id tHint = make_label("24h daily", CGRectMake(348, 12, 80, 16), 11.0, AK_FONT_REGULAR, msg0(C("NSColor"), "secondaryLabelColor"));
+                vmsg1_id(row, "addSubview:", tHint); vmsg0(tHint, "release");
+            } else {
+                const char *appTxt = t->app_name[0] ? t->app_name : (t->bundle_id[0] ? t->bundle_id : "None");
+                id aL = make_label(appTxt, CGRectMake(276, 12, 108, 16), 11.5, AK_FONT_MEDIUM,
+                                   msg0(C("NSColor"), t->bundle_id[0] ? "labelColor" : "secondaryLabelColor"));
+                vmsg1_id(row, "addSubview:", aL); vmsg0(aL, "release");
+
+                id brw = make_button("...", CGRectMake(388, 8, 34, 24), TAG_TR_BROWSE_BASE + i, "onTriggerBrowse:");
+                vmsg1_id(brw, "setToolTip:", ns_str("Browse Applications..."));
+                vmsg1_id(row, "addSubview:", brw); vmsg0(brw, "release");
+
+                tr->runningPop = make_popup(CGRectMake(426, 7, 110, 25), TAG_TR_RUNNING_BASE + i, "onTriggerRunning:");
+                populate_running_apps_for_trigger(tr);
+                vmsg1_id(row, "addSubview:", tr->runningPop); vmsg0(tr->runningPop, "release");
+            }
+
+            /* Col 4: On + Delete */
+            id enChk = make_checkbox("", CGRectMake(colW - 102, 10, 24, 20), TAG_TR_ENABLE_BASE + i,
+                                     t->enabled, "onTriggerEnable:");
+            vmsg1_uint(enChk, "setAutoresizingMask:", AK_ViewMinXMargin);
+            vmsg1_id(row, "addSubview:", enChk); vmsg0(enChk, "release");
+
+            id delB = make_button("Delete", CGRectMake(colW - 76, 8, 66, 24), TAG_TR_DEL_BASE + i, "onTriggerDelete:");
+            vmsg1_uint(delB, "setAutoresizingMask:", AK_ViewMinXMargin);
+            vmsg1_id(row, "addSubview:", delB); vmsg0(delB, "release");
+
+            vmsg1_id(g_docView, "addSubview:", row); vmsg0(row, "release");
+            y += 45.0;
         }
     }
 
     *outH = y + 16.0;
+}
+
+static void add_click_action_row(double padX, double y, const char *label,
+                                 long actTag, int actVal,
+                                 long gammaTag, int gammaVal,
+                                 long presetTag, const char *presetId,
+                                 const AppSettings *snap) {
+    static const char *const actItems[] = {
+        "Open Popout Menu",
+        "None (Do nothing)",
+        "Toggle Systemwide Gamma Curve",
+        "Toggle Grayscale (macOS)",
+        "Toggle Preset"
+    };
+    id lbl = make_label(label, CGRectMake(padX, y + 3, 140, 18), 12.5, AK_FONT_REGULAR,
+                        msg0(C("NSColor"), "labelColor"));
+    vmsg1_id(g_docView, "addSubview:", lbl);
+    vmsg0(lbl, "release");
+
+    id actPop = make_popup(CGRectMake(padX + 148, y, 238, 25), actTag, "onClickActionChanged:");
+    for (int i = 0; i < 5; i++) vmsg1_id(actPop, "addItemWithTitle:", ns_str(actItems[i]));
+    vmsg1_int(actPop, "selectItemAtIndex:", (actVal >= 0 && actVal <= 4) ? actVal : 0);
+    vmsg1_id(g_docView, "addSubview:", actPop);
+    vmsg0(actPop, "release");
+
+    if (actVal == 2) {
+        id gPop = make_popup(CGRectMake(padX + 396, y, 200, 25), gammaTag, "onClickGammaChanged:");
+        add_gamma_popup_items(gPop, "Last Used", false, snap);
+        vmsg1_int(gPop, "selectItemAtIndex:", popup_idx_from_gamma_mode(gammaVal, true, false, snap));
+        vmsg1_id(g_docView, "addSubview:", gPop);
+        vmsg0(gPop, "release");
+    } else if (actVal == 4) {
+        id pPop = make_popup(CGRectMake(padX + 396, y, 200, 25), presetTag, "onClickPresetChanged:");
+        if (!snap || snap->app_preset_count == 0) {
+            vmsg1_id(pPop, "addItemWithTitle:", ns_str("(None)"));
+            vmsg1_int(pPop, "selectItemAtIndex:", 0);
+            vmsg1_bool(pPop, "setEnabled:", NO);
+        } else {
+            g_uiClickPresetCount = 0;
+            int selIdx = 0;
+            for (int p = 0; p < snap->app_preset_count && g_uiClickPresetCount < MAX_APP_PRESETS; p++) {
+                const AppPresetRule *pr = &snap->app_presets[p];
+                copy_str(g_uiClickPresetIds[g_uiClickPresetCount], 64, pr->id);
+                const char *title = pr->app_name[0] ? pr->app_name : (pr->bundle_id[0] ? pr->bundle_id : "Preset");
+                vmsg1_id(pPop, "addItemWithTitle:", ns_str(title));
+                if (presetId && *presetId && strcmp(pr->id, presetId) == 0) selIdx = g_uiClickPresetCount;
+                g_uiClickPresetCount++;
+            }
+            vmsg1_int(pPop, "selectItemAtIndex:", selIdx);
+        }
+        vmsg1_id(g_docView, "addSubview:", pPop);
+        vmsg0(pPop, "release");
+    }
+}
+
+static void rebuild_general_page(double pageW, double *outH) {
+    double padX = 20.0;
+    double y = 18.0;
+    double colW = pageW - padX * 2.0;
+
+    settings_lock();
+    AppSettings snap = g_appSettings;
+    settings_unlock();
+
+    id h1 = make_label("General & DDC Tuning", CGRectMake(padX, y, colW, 22), 15.0, AK_FONT_SEMIBOLD,
+                       msg0(C("NSColor"), "labelColor"));
+    vmsg1_id(g_docView, "addSubview:", h1);
+    vmsg0(h1, "release");
+    y += 28.0;
+
+    bool login = snap.start_on_login || startup_is_enabled();
+    g_genLoginChk = make_checkbox("Launch m1ddc GUI quietly at login (menu bar only)",
+                                  CGRectMake(padX, y, colW, 22), 201, login, "onLoginChkChanged:");
+    vmsg1_id(g_docView, "addSubview:", g_genLoginChk);
+    vmsg0(g_genLoginChk, "release");
+    y += 30.0;
+
+    id wLbl = make_label("DDC Read Wait (ms):", CGRectMake(padX, y + 3, 170, 18), 12.5, AK_FONT_REGULAR,
+                         msg0(C("NSColor"), "labelColor"));
+    vmsg1_id(g_docView, "addSubview:", wLbl);
+    vmsg0(wLbl, "release");
+
+    char wbuf[16];
+    snprintf(wbuf, sizeof(wbuf), "%d", snap.ddc_read_wait_ms);
+    g_genWaitField = msg1_rect(msg0(C("NSTextField"), "alloc"), "initWithFrame:", CGRectMake(padX + 175, y + 1, 68, 23));
+    vmsg1_bool(g_genWaitField, "setEditable:", YES);
+    vmsg1_bool(g_genWaitField, "setBezeled:", YES);
+    vmsg1_bool(g_genWaitField, "setDrawsBackground:", YES);
+    vmsg1_id(g_genWaitField, "setStringValue:", ns_str(wbuf));
+    vmsg1_int(g_genWaitField, "setAlignment:", AK_AlignRight);
+    vmsg1_int(g_genWaitField, "setTag:", 203);
+    vmsg1_id(g_genWaitField, "setDelegate:", g_uiTarget);
+    vmsg1_id(g_docView, "addSubview:", g_genWaitField);
+    vmsg0(g_genWaitField, "release");
+
+    g_genWaitStepper = msg1_rect(msg0(C("NSStepper"), "alloc"), "initWithFrame:", CGRectMake(padX + 247, y + 1, 19, 23));
+    vmsg1_dbl(g_genWaitStepper, "setMinValue:", 1.0);
+    vmsg1_dbl(g_genWaitStepper, "setMaxValue:", (double)DDC_READ_WAIT_MAX_MS);
+    vmsg1_dbl(g_genWaitStepper, "setIncrement:", 10.0);
+    vmsg1_bool(g_genWaitStepper, "setValueWraps:", NO);
+    vmsg1_int(g_genWaitStepper, "setIntegerValue:", snap.ddc_read_wait_ms);
+    vmsg1_int(g_genWaitStepper, "setTag:", 204);
+    vmsg1_id(g_genWaitStepper, "setTarget:", g_uiTarget);
+    vmsg1_sel(g_genWaitStepper, "setAction:", S("onDdcWaitStepper:"));
+    vmsg1_id(g_docView, "addSubview:", g_genWaitStepper);
+    vmsg0(g_genWaitStepper, "release");
+
+    id wHint = make_label("Default 50 ms. Increase if DDC reads fail on a monitor.",
+                          CGRectMake(padX + 276, y + 4, colW - 276, 18), 11.5, AK_FONT_REGULAR,
+                          msg0(C("NSColor"), "secondaryLabelColor"));
+    vmsg1_id(g_docView, "addSubview:", wHint);
+    vmsg0(wHint, "release");
+    y += 46.0;
+
+    id h2 = make_label("Menu Bar Click Actions", CGRectMake(padX, y, colW, 22), 15.0, AK_FONT_SEMIBOLD,
+                       msg0(C("NSColor"), "labelColor"));
+    vmsg1_id(g_docView, "addSubview:", h2);
+    vmsg0(h2, "release");
+    y += 28.0;
+
+    add_click_action_row(padX, y, "Left-Click Action:",
+                         501, snap.left_click_action, 503, snap.left_click_gamma,
+                         TAG_CLICK_PRESET_LEFT, snap.left_click_preset_id, &snap);
+    y += 32.0;
+    add_click_action_row(padX, y, "Right-Click Action:",
+                         502, snap.right_click_action, 504, snap.right_click_gamma,
+                         TAG_CLICK_PRESET_RIGHT, snap.right_click_preset_id, &snap);
+    y += 32.0;
+
+    id hint = make_label("Open m1ddc GUI from Applications/Spotlight anytime to reopen Settings if both clicks are customized.",
+                         CGRectMake(padX, y, colW, 18), 11.5, AK_FONT_REGULAR,
+                         msg0(C("NSColor"), "secondaryLabelColor"));
+    vmsg1_id(g_docView, "addSubview:", hint);
+    vmsg0(hint, "release");
+    y += 30.0;
+
+    *outH = y;
 }
 
 static void rebuild_settings_page(bool reset_scroll) {
@@ -5843,10 +6386,11 @@ static void rebuild_settings_page(bool reset_scroll) {
     clear_doc_view_children();
 
     double docH = 400.0;
-    if (g_activeTab == 0) rebuild_displays_hotkeys_page(pageW, &docH);
-    else if (g_activeTab == 1) rebuild_sliders_filters_page(pageW, &docH);
-    else if (g_activeTab == 2) rebuild_presets_schedules_page(pageW, &docH);
-    else rebuild_general_backup_page(pageW, &docH);
+    if (g_activeTab == 0) rebuild_general_page(pageW, &docH);
+    else if (g_activeTab == 1) rebuild_displays_hotkeys_page(pageW, &docH);
+    else if (g_activeTab == 2) rebuild_sliders_filters_page(pageW, &docH);
+    else if (g_activeTab == 3) rebuild_presets_schedules_page(pageW, &docH);
+    else rebuild_export_page(pageW, &docH);
 
     if (docH < svBounds.size.height) docH = svBounds.size.height;
     vmsg1_rect(g_docView, "setFrame:", CGRectMake(0, 0, pageW, docH));
@@ -5877,9 +6421,9 @@ static void rebuild_status_menu(id menu) {
 
     KnownMonitorView known[MAX_KNOWN_MONITORS];
     int n = brightness_get_known_monitors(known, MAX_KNOWN_MONITORS);
-    bool pts = false;
     settings_lock();
-    pts = g_appSettings.use_points_for_brightness;
+    bool showDefaultBri = g_appSettings.show_default_brightness_sliders;
+    AppSettings snap = g_appSettings;
     settings_unlock();
 
     id hdr = make_menu_item("Displays", NULL, "");
@@ -5887,117 +6431,120 @@ static void rebuild_status_menu(id menu) {
     vmsg1_id(menu, "addItem:", hdr);
     vmsg0(hdr, "release");
 
-    int shown = 0;
-    for (int i = 0; i < n && g_menuSliderCount < MAX_MENU_SLIDERS; i++) {
-        if (!known[i].is_connected) continue;
-        shown++;
-        uint32_t mask = known[i].enabled_sliders ? known[i].enabled_sliders : SLIDER_BRIGHTNESS;
-        bool singleBri = (mask == SLIDER_BRIGHTNESS);
-        bool nativeOnly = (known[i].is_internal || known[i].uses_display_services);
+    typedef struct { int monIdx; int feat; bool show_mon_name; } MenuRowSpec;
+    MenuRowSpec rows[MAX_MENU_SLIDERS];
+    int rowCount = 0;
 
-        char titleBuf[160];
-        if (known[i].is_inactive_input) {
-            snprintf(titleBuf, sizeof(titleBuf), "%s (Other Input)", known[i].display_name);
-        } else {
-            copy_str(titleBuf, sizeof(titleBuf), known[i].display_name);
+    if (showDefaultBri) {
+        for (int i = 0; i < n && rowCount < MAX_MENU_SLIDERS; i++) {
+            if (!known[i].is_connected) continue;
+            rows[rowCount].monIdx = i;
+            rows[rowCount].feat = DDC_FEATURE_BRIGHTNESS;
+            rows[rowCount].show_mon_name = true;
+            rowCount++;
         }
-
-        if (!singleBri) {
-            id monHdr = make_menu_item(titleBuf, NULL, "");
-            vmsg1_bool(monHdr, "setEnabled:", NO);
-            vmsg1_id(menu, "addItem:", monHdr);
-            vmsg0(monHdr, "release");
-        }
-
-        static const struct {
-            uint32_t bit;
-            int feat;
-            const char *name;
-            bool ddc_only;
-            double min_v;
-        } mSliders[] = {
-            { SLIDER_BRIGHTNESS, DDC_FEATURE_BRIGHTNESS, "Brightness",   false, 0.0  },
-            { SLIDER_CONTRAST,   DDC_FEATURE_CONTRAST,   "Contrast",     true,  0.0  },
-            { SLIDER_VOLUME,     DDC_FEATURE_VOLUME,     "Volume",       true,  0.0  },
-            { SLIDER_RED,        DDC_FEATURE_RED,        "Red Gain",     true,  0.0  },
-            { SLIDER_GREEN,      DDC_FEATURE_GREEN,      "Green Gain",   true,  0.0  },
-            { SLIDER_BLUE,       DDC_FEATURE_BLUE,       "Blue Gain",    true,  0.0  },
-            { SLIDER_GAMMA_DIM,  DDC_FEATURE_GAMMA_DIM,  "Software Dim", false, 10.0 }
-        };
-        const int mVals[] = {
-            known[i].current_brightness, known[i].current_contrast, known[i].current_volume,
-            known[i].current_red, known[i].current_green, known[i].current_blue,
-            known[i].gamma_dim_pct > 0 ? known[i].gamma_dim_pct : 100
-        };
-
-        for (size_t s = 0; s < sizeof(mSliders) / sizeof(mSliders[0]) && g_menuSliderCount < MAX_MENU_SLIDERS; s++) {
-            if (!(mask & mSliders[s].bit)) continue;
-            if (nativeOnly && mSliders[s].ddc_only) continue;
-
-            int idx = g_menuSliderCount++;
-            copy_str(g_menuSliderIds[idx], sizeof(g_menuSliderIds[idx]), known[i].hardware_id);
-            g_menuSliderFeatures[idx] = mSliders[s].feat;
-
-            bool unavail = false;
-            const char *errMsg = NULL;
-            if (mSliders[s].feat != DDC_FEATURE_GAMMA_DIM && known[i].ddc_unavailable && !nativeOnly) {
-                unavail = true;
-                errMsg = known[i].ddc_error[0] ? known[i].ddc_error : "DDC/CI is not available for this display.";
-            } else if (mSliders[s].ddc_only && (known[i].extra_unavail_mask & mSliders[s].bit)) {
-                unavail = true;
-                errMsg = "This DDC/CI control is unsupported or did not respond on this display.";
-            }
-
-            id rowView = msg1_rect(msg0(C("NSView"), "alloc"), "initWithFrame:", CGRectMake(0, 0, 270, 48));
-            const char *rowTitle = singleBri ? titleBuf : mSliders[s].name;
-            id nameL = make_label(rowTitle, CGRectMake(14, 26, 190, 16),
-                                  singleBri ? 12.0 : 11.5,
-                                  singleBri ? AK_FONT_SEMIBOLD : AK_FONT_MEDIUM,
-                                  msg0(C("NSColor"), unavail ? "secondaryLabelColor" : "labelColor"));
-            vmsg1_id(rowView, "addSubview:", nameL);
-            vmsg0(nameL, "release");
-
-            char vbuf[24];
-            if (unavail) {
-                copy_str(vbuf, sizeof(vbuf), "N/A");
-            } else if (mSliders[s].feat == DDC_FEATURE_BRIGHTNESS && pts) {
-                snprintf(vbuf, sizeof(vbuf), "%d pts", mVals[s]);
-            } else {
-                snprintf(vbuf, sizeof(vbuf), "%d%%", mVals[s]);
-            }
-            id valL = make_label(vbuf, CGRectMake(208, 26, 48, 16), 11.5, AK_FONT_MEDIUM,
-                                 msg0(C("NSColor"), unavail ? "tertiaryLabelColor" : "secondaryLabelColor"));
-            vmsg1_int(valL, "setAlignment:", AK_AlignRight);
-            g_menuSliderLabels[idx] = valL;
-            vmsg1_id(rowView, "addSubview:", valL);
-            vmsg0(valL, "release");
-
-            id sl = msg1_rect(msg0(C("NSSlider"), "alloc"), "initWithFrame:", CGRectMake(14, 4, 242, 20));
-            vmsg1_dbl(sl, "setMinValue:", mSliders[s].min_v);
-            vmsg1_dbl(sl, "setMaxValue:", 100.0);
-            vmsg1_int(sl, "setIntegerValue:", mVals[s]);
-            vmsg1_bool(sl, "setContinuous:", YES);
-            vmsg1_int(sl, "setTag:", TAG_MENU_SLIDER_BASE + idx);
-            vmsg1_id(sl, "setTarget:", g_uiTarget);
-            vmsg1_sel(sl, "setAction:", S("onMenuSliderChanged:"));
-            if (unavail && errMsg) {
-                vmsg1_bool(sl, "setEnabled:", NO);
-                vmsg1_id(sl, "setToolTip:", ns_str(errMsg));
-                vmsg1_id(rowView, "setToolTip:", ns_str(errMsg));
-            }
-            vmsg1_id(rowView, "addSubview:", sl);
-            vmsg0(sl, "release");
-
-            id item = make_menu_item("", NULL, "");
-            vmsg1_id(item, "setView:", rowView);
-            vmsg0(rowView, "release");
-            vmsg1_id(menu, "addItem:", item);
-            vmsg0(item, "release");
+    }
+    for (int r = 0; r < snap.menu_slider_count && rowCount < MAX_MENU_SLIDERS; r++) {
+        const MenuSliderRule *mr = &snap.menu_sliders[r];
+        for (int i = 0; i < n && rowCount < MAX_MENU_SLIDERS; i++) {
+            if (!known[i].is_connected) continue;
+            bool match = (strcasecmp(mr->target_monitor_id, "ALL") == 0 ||
+                          strcasecmp(known[i].hardware_id, mr->target_monitor_id) == 0 ||
+                          (known[i].legacy_id[0] && strcasecmp(known[i].legacy_id, mr->target_monitor_id) == 0));
+            if (!match) continue;
+            bool nativeOnly = (known[i].is_internal || known[i].uses_display_services);
+            bool ddcOnly = (mr->feature != DDC_FEATURE_BRIGHTNESS && mr->feature != DDC_FEATURE_GAMMA_DIM);
+            if (nativeOnly && ddcOnly) continue;
+            rows[rowCount].monIdx = i;
+            rows[rowCount].feat = mr->feature;
+            rows[rowCount].show_mon_name = false;
+            rowCount++;
         }
     }
 
+    int shown = 0;
+    for (int rc = 0; rc < rowCount && g_menuSliderCount < MAX_MENU_SLIDERS; rc++) {
+        int i = rows[rc].monIdx;
+        int feat = rows[rc].feat;
+        shown++;
+        bool nativeOnly = (known[i].is_internal || known[i].uses_display_services);
+        bool ddcOnly = (feat != DDC_FEATURE_BRIGHTNESS && feat != DDC_FEATURE_GAMMA_DIM);
+        uint32_t bit = slider_bit_for_feature(feat);
+
+        int val = known[i].current_brightness;
+        if (feat == DDC_FEATURE_CONTRAST) val = known[i].current_contrast;
+        else if (feat == DDC_FEATURE_VOLUME) val = known[i].current_volume;
+        else if (feat == DDC_FEATURE_RED) val = known[i].current_red;
+        else if (feat == DDC_FEATURE_GREEN) val = known[i].current_green;
+        else if (feat == DDC_FEATURE_BLUE) val = known[i].current_blue;
+        else if (feat == DDC_FEATURE_GAMMA_DIM) val = known[i].gamma_dim_pct > 0 ? known[i].gamma_dim_pct : 100;
+
+        int idx = g_menuSliderCount++;
+        copy_str(g_menuSliderIds[idx], sizeof(g_menuSliderIds[idx]), known[i].hardware_id);
+        g_menuSliderFeatures[idx] = feat;
+
+        bool unavail = false;
+        const char *errMsg = NULL;
+        if (feat != DDC_FEATURE_GAMMA_DIM && known[i].ddc_unavailable && !nativeOnly) {
+            unavail = true;
+            errMsg = known[i].ddc_error[0] ? known[i].ddc_error : "DDC/CI is not available for this display.";
+        } else if (ddcOnly && (known[i].extra_unavail_mask & bit)) {
+            unavail = true;
+            errMsg = "This DDC/CI control is unsupported or did not respond on this display.";
+        }
+
+        char titleBuf[192];
+        if (rows[rc].show_mon_name) {
+            if (known[i].is_inactive_input) snprintf(titleBuf, sizeof(titleBuf), "%s (Other Input)", known[i].display_name);
+            else copy_str(titleBuf, sizeof(titleBuf), known[i].display_name);
+        } else {
+            snprintf(titleBuf, sizeof(titleBuf), "%s — %s", known[i].display_name, feature_short_name(feat));
+        }
+
+        id rowView = msg1_rect(msg0(C("NSView"), "alloc"), "initWithFrame:", CGRectMake(0, 0, 270, 48));
+        id nameL = make_label(titleBuf, CGRectMake(14, 26, 190, 16),
+                              rows[rc].show_mon_name ? 12.0 : 11.5,
+                              rows[rc].show_mon_name ? AK_FONT_SEMIBOLD : AK_FONT_MEDIUM,
+                              msg0(C("NSColor"), unavail ? "secondaryLabelColor" : "labelColor"));
+        vmsg1_id(rowView, "addSubview:", nameL);
+        vmsg0(nameL, "release");
+
+        char vbuf[24];
+        if (unavail) copy_str(vbuf, sizeof(vbuf), "N/A");
+        else snprintf(vbuf, sizeof(vbuf), "%d", val);
+
+        id valL = make_label(vbuf, CGRectMake(208, 26, 48, 16), 11.5, AK_FONT_MEDIUM,
+                             msg0(C("NSColor"), unavail ? "tertiaryLabelColor" : "secondaryLabelColor"));
+        vmsg1_int(valL, "setAlignment:", AK_AlignRight);
+        g_menuSliderLabels[idx] = valL;
+        vmsg1_id(rowView, "addSubview:", valL);
+        vmsg0(valL, "release");
+
+        id sl = msg1_rect(msg0(C("NSSlider"), "alloc"), "initWithFrame:", CGRectMake(14, 4, 242, 20));
+        vmsg1_dbl(sl, "setMinValue:", (feat == DDC_FEATURE_GAMMA_DIM) ? 10.0 : 0.0);
+        vmsg1_dbl(sl, "setMaxValue:", 100.0);
+        vmsg1_int(sl, "setIntegerValue:", val);
+        vmsg1_bool(sl, "setContinuous:", YES);
+        vmsg1_int(sl, "setTag:", TAG_MENU_SLIDER_BASE + idx);
+        vmsg1_id(sl, "setTarget:", g_uiTarget);
+        vmsg1_sel(sl, "setAction:", S("onMenuSliderChanged:"));
+        if (unavail && errMsg) {
+            vmsg1_bool(sl, "setEnabled:", NO);
+            vmsg1_id(sl, "setToolTip:", ns_str(errMsg));
+            vmsg1_id(rowView, "setToolTip:", ns_str(errMsg));
+        }
+        vmsg1_id(rowView, "addSubview:", sl);
+        vmsg0(sl, "release");
+
+        id item = make_menu_item("", NULL, "");
+        vmsg1_id(item, "setView:", rowView);
+        vmsg0(rowView, "release");
+        vmsg1_id(menu, "addItem:", item);
+        vmsg0(item, "release");
+    }
+
     if (shown == 0) {
-        id none = make_menu_item("No controllable displays connected", NULL, "");
+        id none = make_menu_item("No sliders configured", NULL, "");
         vmsg1_bool(none, "setEnabled:", NO);
         vmsg1_id(menu, "addItem:", none);
         vmsg0(none, "release");
@@ -6005,7 +6552,7 @@ static void rebuild_status_menu(id menu) {
 
     vmsg1_id(menu, "addItem:", msg0(C("NSMenuItem"), "separatorItem"));
 
-    /* Display Filters submenu (Darkroom, Invert, Warmth, optional macOS Grayscale) */
+    /* Display Filters submenu (built-in + custom + optional macOS Grayscale) */
     id fltRoot = make_menu_item("Display Filters", NULL, "");
     id fltSub = msg0(msg0(C("NSMenu"), "alloc"), "init");
     int commonMode = -2;
@@ -6019,6 +6566,16 @@ static void rebuild_status_menu(id menu) {
         vmsg1_int(fi, "setTag:", fm);
         vmsg1_id(fi, "setTarget:", g_uiTarget);
         if (commonMode == fm) vmsg1_int(fi, "setState:", AK_StateOn);
+        vmsg1_id(fltSub, "addItem:", fi);
+        vmsg0(fi, "release");
+    }
+    for (int c = 0; c < snap.custom_gamma_count; c++) {
+        int mode = GAMMA_FILTER_CUSTOM_BASE + c;
+        const char *nm = snap.custom_gammas[c].name[0] ? snap.custom_gammas[c].name : "Custom Filter";
+        id fi = make_menu_item(nm, "onMenuFilterSelected:", "");
+        vmsg1_int(fi, "setTag:", mode);
+        vmsg1_id(fi, "setTarget:", g_uiTarget);
+        if (commonMode == mode) vmsg1_int(fi, "setState:", AK_StateOn);
         vmsg1_id(fltSub, "addItem:", fi);
         vmsg0(fi, "release");
     }
@@ -6080,7 +6637,7 @@ static void imp_on_menu_slider(id self, SEL _cmd, id sender) {
         brightness_set_by_hardware_id(g_menuSliderIds[idx], val);
     } else if (brightness_set_extra_slider(g_menuSliderIds[idx], feat, val) && g_menuSliderLabels[idx]) {
         char buf[24];
-        snprintf(buf, sizeof(buf), "%d%%", val);
+        snprintf(buf, sizeof(buf), "%d", val);
         vmsg1_id(g_menuSliderLabels[idx], "setStringValue:", ns_str(buf));
     }
 }
@@ -6089,7 +6646,114 @@ static void imp_on_menu_filter_selected(id self, SEL _cmd, id sender) {
     (void)self; (void)_cmd;
     int mode = (int)imsg0(sender, "tag");
     brightness_set_monitor_gamma("ALL", mode, -1);
-    if (g_settingsWnd && g_activeTab == 1) rebuild_settings_page(false);
+    if (g_settingsWnd && g_activeTab == 2) rebuild_settings_page(false);
+}
+
+static void imp_on_click_action_changed(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    long tag = imsg0(sender, "tag");
+    int sel = (int)imsg0(sender, "indexOfSelectedItem");
+    if (sel < 0 || sel > 4) sel = 0;
+    settings_lock();
+    if (tag == 501) g_appSettings.left_click_action = sel;
+    else if (tag == 502) g_appSettings.right_click_action = sel;
+    settings_unlock();
+    settings_save_locked(&g_appSettings);
+    if (g_settingsWnd && g_activeTab == 0) rebuild_settings_page(false);
+}
+
+static void imp_on_click_gamma_changed(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    long tag = imsg0(sender, "tag");
+    int sel = (int)imsg0(sender, "indexOfSelectedItem");
+    settings_lock();
+    int mode = gamma_mode_from_popup_idx(sel, true, false, &g_appSettings);
+    if (tag == 503) g_appSettings.left_click_gamma = mode;
+    else if (tag == 504) g_appSettings.right_click_gamma = mode;
+    settings_unlock();
+    settings_save_locked(&g_appSettings);
+}
+
+static void imp_on_click_preset_changed(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    long tag = imsg0(sender, "tag");
+    int sel = (int)imsg0(sender, "indexOfSelectedItem");
+    if (sel < 0 || sel >= g_uiClickPresetCount) return;
+    settings_lock();
+    if (tag == TAG_CLICK_PRESET_LEFT) copy_str(g_appSettings.left_click_preset_id, 64, g_uiClickPresetIds[sel]);
+    else if (tag == TAG_CLICK_PRESET_RIGHT) copy_str(g_appSettings.right_click_preset_id, 64, g_uiClickPresetIds[sel]);
+    settings_unlock();
+    settings_save_locked(&g_appSettings);
+}
+
+static void perform_click_action(int act, int gamma_sel, const char *preset_id) {
+    if (act == 0) {
+        if (g_statusItem && g_statusMenu) vmsg1_id(g_statusItem, "popUpStatusItemMenu:", g_statusMenu);
+        return;
+    }
+    if (act == 1) return;
+    if (act == 3) {
+        sysfilter_set_grayscale(!sysfilter_is_grayscale());
+        return;
+    }
+    if (act == 4) {
+        if (!preset_id || !*preset_id) return;
+        AppPresetRule pr;
+        bool found = false;
+        settings_lock();
+        for (int i = 0; i < g_appSettings.app_preset_count; i++) {
+            if (strcmp(g_appSettings.app_presets[i].id, preset_id) == 0) {
+                pr = g_appSettings.app_presets[i];
+                found = true;
+                break;
+            }
+        }
+        settings_unlock();
+        if (found) {
+            brightness_apply_rule_values(pr.target_monitor_id, pr.brightness, pr.contrast,
+                                         pr.volume, pr.red, pr.green, pr.blue, pr.gamma_filter);
+            nightshift_set_override(pr.disable_night_shift);
+        }
+        return;
+    }
+    int last_gf = GAMMA_FILTER_DARKROOM;
+    settings_lock();
+    last_gf = g_appSettings.last_gamma_filter;
+    int target_mode = (gamma_sel == 0) ? last_gf : gamma_sel;
+    if (target_mode == GAMMA_FILTER_NONE || !gamma_mode_is_valid(target_mode, &g_appSettings)) {
+        target_mode = GAMMA_FILTER_DARKROOM;
+    }
+    settings_unlock();
+    bool any_active = false;
+    pthread_mutex_lock(&g_cs);
+    for (int i = 0; i < g_monitorCount; i++) {
+        if (g_monitors[i].gamma_filter == target_mode) { any_active = true; break; }
+    }
+    pthread_mutex_unlock(&g_cs);
+    brightness_set_monitor_gamma("ALL", any_active ? GAMMA_FILTER_NONE : target_mode, -1);
+    if (g_settingsWnd && g_activeTab == 2) rebuild_settings_page(false);
+}
+
+static void imp_on_status_item_clicked(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd; (void)sender;
+    id app = msg0(C("NSApplication"), "sharedApplication");
+    id ev = app ? msg0(app, "currentEvent") : nil;
+    unsigned long etype = ev ? umsg0(ev, "type") : 0;
+    unsigned long mods = ev ? umsg0(ev, "modifierFlags") : 0;
+    int act = 0, gsel = 0;
+    char pid[64] = "";
+    settings_lock();
+    if (etype == 4 || etype == 3 || (mods & AK_ModControl)) {
+        act = g_appSettings.right_click_action;
+        gsel = g_appSettings.right_click_gamma;
+        copy_str(pid, sizeof(pid), g_appSettings.right_click_preset_id);
+    } else {
+        act = g_appSettings.left_click_action;
+        gsel = g_appSettings.left_click_gamma;
+        copy_str(pid, sizeof(pid), g_appSettings.left_click_preset_id);
+    }
+    settings_unlock();
+    perform_click_action(act, gsel, pid);
 }
 
 static void imp_on_menu_grayscale_toggle(id self, SEL _cmd, id sender) {
@@ -6097,38 +6761,146 @@ static void imp_on_menu_grayscale_toggle(id self, SEL _cmd, id sender) {
     sysfilter_set_grayscale(!sysfilter_is_grayscale());
 }
 
-static void imp_on_slider_toggle(id self, SEL _cmd, id sender) {
+static void imp_on_default_bri_sliders(id self, SEL _cmd, id sender) {
     (void)self; (void)_cmd;
-    static const uint32_t bits[] = {
-        SLIDER_BRIGHTNESS, SLIDER_CONTRAST, SLIDER_VOLUME,
-        SLIDER_RED, SLIDER_GREEN, SLIDER_BLUE, SLIDER_GAMMA_DIM
-    };
-    long raw = imsg0(sender, "tag") - TAG_SL_CHK_BASE;
-    int monIdx = (int)(raw / 8);
-    int bIdx = (int)(raw % 8);
-    if (monIdx < 0 || monIdx >= g_uiMonCount || !g_uiMonRows || bIdx < 0 || bIdx >= 7) return;
     bool on = (imsg0(sender, "state") == AK_StateOn);
     settings_lock();
-    uint32_t curMask = SLIDER_BRIGHTNESS;
-    for (int k = 0; k < g_appSettings.known_monitor_count; k++) {
-        if (strcasecmp(g_appSettings.known_monitors[k].hardware_id, g_uiMonRows[monIdx].hardware_id) == 0) {
-            curMask = g_appSettings.known_monitors[k].enabled_sliders;
-            break;
-        }
+    g_appSettings.show_default_brightness_sliders = on;
+    settings_unlock();
+    settings_save_locked(&g_appSettings);
+}
+
+static int find_msl_idx_locked(const char *id) {
+    for (int i = 0; i < g_appSettings.menu_slider_count; i++) {
+        if (strcmp(g_appSettings.menu_sliders[i].id, id) == 0) return i;
+    }
+    return -1;
+}
+
+static void imp_on_add_menu_slider(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd; (void)sender;
+    settings_lock();
+    if (g_appSettings.menu_slider_count < MAX_MENU_SLIDER_RULES) {
+        MenuSliderRule *mr = &g_appSettings.menu_sliders[g_appSettings.menu_slider_count++];
+        memset(mr, 0, sizeof(*mr));
+        generate_rule_id(mr->id, sizeof(mr->id));
+        copy_str(mr->target_monitor_id, sizeof(mr->target_monitor_id), "ALL");
+        mr->feature = DDC_FEATURE_CONTRAST;
     }
     settings_unlock();
-    uint32_t nextMask = on ? (curMask | bits[bIdx]) : (curMask & ~bits[bIdx]);
-    brightness_set_monitor_sliders_mask(g_uiMonRows[monIdx].hardware_id, nextMask);
-    if (on && bIdx >= 1 && bIdx <= 5) {
+    settings_save_locked(&g_appSettings);
+    brightness_request_refresh();
+    rebuild_settings_page(false);
+}
+
+static void imp_on_msl_target(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    int idx = (int)(imsg0(sender, "tag") - TAG_MSL_TARGET_BASE);
+    long sel = imsg0(sender, "indexOfSelectedItem");
+    if (idx >= 0 && idx < g_uiMenuSliderCount && g_uiMenuSliders && sel >= 0 && sel < g_uiMenuSliders[idx].target_count) {
+        settings_lock();
+        int mIdx = find_msl_idx_locked(g_uiMenuSliders[idx].id);
+        if (mIdx >= 0) {
+            copy_str(g_appSettings.menu_sliders[mIdx].target_monitor_id, 128,
+                     g_uiMenuSliders[idx].target_ids[sel]);
+        }
+        settings_unlock();
+        settings_save_locked(&g_appSettings);
         brightness_request_refresh();
     }
+}
+
+static void imp_on_msl_feature(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    int idx = (int)(imsg0(sender, "tag") - TAG_MSL_FEAT_BASE);
+    int sel = (int)imsg0(sender, "indexOfSelectedItem");
+    if (idx >= 0 && idx < g_uiMenuSliderCount && g_uiMenuSliders) {
+        settings_lock();
+        int mIdx = find_msl_idx_locked(g_uiMenuSliders[idx].id);
+        if (mIdx >= 0) g_appSettings.menu_sliders[mIdx].feature = slider_pop_idx_to_feature(sel);
+        settings_unlock();
+        settings_save_locked(&g_appSettings);
+        brightness_request_refresh();
+    }
+}
+
+static void imp_on_msl_delete(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    int idx = (int)(imsg0(sender, "tag") - TAG_MSL_DEL_BASE);
+    if (idx >= 0 && idx < g_uiMenuSliderCount && g_uiMenuSliders) {
+        settings_lock();
+        int mIdx = find_msl_idx_locked(g_uiMenuSliders[idx].id);
+        if (mIdx >= 0) {
+            memmove(&g_appSettings.menu_sliders[mIdx], &g_appSettings.menu_sliders[mIdx + 1],
+                    sizeof(MenuSliderRule) * (size_t)(g_appSettings.menu_slider_count - mIdx - 1));
+            g_appSettings.menu_slider_count--;
+        }
+        settings_unlock();
+        settings_save_locked(&g_appSettings);
+        rebuild_settings_page(false);
+    }
+}
+
+static int find_cg_idx_locked(const char *id) {
+    for (int i = 0; i < g_appSettings.custom_gamma_count; i++) {
+        if (strcmp(g_appSettings.custom_gammas[i].id, id) == 0) return i;
+    }
+    return -1;
+}
+
+static void imp_on_add_custom_gamma(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd; (void)sender;
+    settings_lock();
+    if (g_appSettings.custom_gamma_count < MAX_CUSTOM_GAMMA_FILTERS) {
+        CustomGammaFilter *f = &g_appSettings.custom_gammas[g_appSettings.custom_gamma_count++];
+        memset(f, 0, sizeof(*f));
+        generate_rule_id(f->id, sizeof(f->id));
+        snprintf(f->name, sizeof(f->name), "Custom %d", g_appSettings.custom_gamma_count);
+        f->red_pct = 100; f->green_pct = 75; f->blue_pct = 50; f->gamma_x100 = 100; f->invert = false;
+    }
+    settings_unlock();
+    settings_save_locked(&g_appSettings);
+    rebuild_settings_page(false);
+}
+
+static void imp_on_cg_invert(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    int idx = (int)(imsg0(sender, "tag") - TAG_CG_INV_BASE);
+    if (idx < 0 || idx >= g_uiCustomGammaCount) return;
+    bool on = (imsg0(sender, "state") == AK_StateOn);
+    settings_lock();
+    int cIdx = find_cg_idx_locked(g_uiCustomGammaIds[idx]);
+    if (cIdx >= 0) g_appSettings.custom_gammas[cIdx].invert = on;
+    settings_unlock();
+    settings_save_locked(&g_appSettings);
+    gamma_reapply_all_monitors();
+}
+
+static void imp_on_cg_delete(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    int idx = (int)(imsg0(sender, "tag") - TAG_CG_DEL_BASE);
+    if (idx < 0 || idx >= g_uiCustomGammaCount) return;
+    settings_lock();
+    int cIdx = find_cg_idx_locked(g_uiCustomGammaIds[idx]);
+    if (cIdx >= 0) {
+        memmove(&g_appSettings.custom_gammas[cIdx], &g_appSettings.custom_gammas[cIdx + 1],
+                sizeof(CustomGammaFilter) * (size_t)(g_appSettings.custom_gamma_count - cIdx - 1));
+        g_appSettings.custom_gamma_count--;
+    }
+    settings_unlock();
+    settings_save_locked(&g_appSettings);
+    gamma_reapply_all_monitors();
+    rebuild_settings_page(false);
 }
 
 static void imp_on_mon_filter_changed(id self, SEL _cmd, id sender) {
     (void)self; (void)_cmd;
     int monIdx = (int)(imsg0(sender, "tag") - TAG_SL_FILTER_BASE);
-    int mode = (int)imsg0(sender, "indexOfSelectedItem");
+    int sel = (int)imsg0(sender, "indexOfSelectedItem");
     if (monIdx >= 0 && monIdx < g_uiMonCount && g_uiMonRows) {
+        settings_lock();
+        int mode = gamma_mode_from_popup_idx(sel, false, true, &g_appSettings);
+        settings_unlock();
         brightness_set_monitor_gamma(g_uiMonRows[monIdx].hardware_id, mode, -1);
     }
 }
@@ -6265,7 +7037,7 @@ static void imp_on_preset_gamma(id self, SEL _cmd, id sender) {
     if (idx >= 0 && idx >= 0 && idx < g_uiPresetCount && g_uiPresets) {
         settings_lock();
         int pIdx = find_preset_idx_locked(g_uiPresets[idx].id);
-        if (pIdx >= 0) g_appSettings.app_presets[pIdx].gamma_filter = (sel <= 0) ? -1 : (sel - 1);
+        if (pIdx >= 0) g_appSettings.app_presets[pIdx].gamma_filter = gamma_mode_from_popup_idx(sel, true, true, &g_appSettings);
         settings_unlock();
         settings_save_locked(&g_appSettings);
     }
@@ -6358,7 +7130,27 @@ static void imp_on_sched_gamma(id self, SEL _cmd, id sender) {
     if (idx >= 0 && idx < g_uiSchedCount && g_uiScheds) {
         settings_lock();
         int sIdx = find_sched_idx_locked(g_uiScheds[idx].id);
-        if (sIdx >= 0) g_appSettings.schedules[sIdx].gamma_filter = (sel <= 0) ? -1 : (sel - 1);
+        if (sIdx >= 0) g_appSettings.schedules[sIdx].gamma_filter = gamma_mode_from_popup_idx(sel, true, true, &g_appSettings);
+        settings_unlock();
+        settings_save_locked(&g_appSettings);
+    }
+}
+
+static void imp_on_sched_preset(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    int idx = (int)(imsg0(sender, "tag") - TAG_SC_PRESET_BASE);
+    int sel = (int)imsg0(sender, "indexOfSelectedItem");
+    if (idx >= 0 && idx < g_uiSchedCount && g_uiScheds) {
+        settings_lock();
+        int sIdx = find_sched_idx_locked(g_uiScheds[idx].id);
+        if (sIdx >= 0) {
+            if (sel <= 0 || sel - 1 >= g_appSettings.app_preset_count) {
+                g_appSettings.schedules[sIdx].preset_id[0] = '\0';
+            } else {
+                copy_str(g_appSettings.schedules[sIdx].preset_id, 64,
+                         g_appSettings.app_presets[sel - 1].id);
+            }
+        }
         settings_unlock();
         settings_save_locked(&g_appSettings);
     }
@@ -6374,6 +7166,138 @@ static void imp_on_sched_delete(id self, SEL _cmd, id sender) {
         memmove(&g_appSettings.schedules[sIdx], &g_appSettings.schedules[sIdx + 1],
                 sizeof(DdcScheduleRule) * (size_t)(g_appSettings.schedule_count - sIdx - 1));
         g_appSettings.schedule_count--;
+    }
+    settings_unlock();
+    settings_save_locked(&g_appSettings);
+    schedule_rearm_timer();
+    rebuild_settings_page(false);
+}
+
+static int find_trigger_idx_locked(const char *id) {
+    for (int i = 0; i < g_appSettings.trigger_count; i++) {
+        if (strcmp(g_appSettings.triggers[i].id, id) == 0) return i;
+    }
+    return -1;
+}
+
+static void imp_on_add_trigger(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd; (void)sender;
+    settings_lock();
+    if (g_appSettings.trigger_count < MAX_PRESET_TRIGGERS) {
+        PresetTrigger *t = &g_appSettings.triggers[g_appSettings.trigger_count++];
+        memset(t, 0, sizeof(*t));
+        generate_rule_id(t->id, 64);
+        if (g_appSettings.app_preset_count > 0) copy_str(t->preset_id, 64, g_appSettings.app_presets[0].id);
+        t->type = 0;
+        t->hour = 21; t->minute = 0; t->days_mask = 0x7F;
+        t->enabled = true;
+    }
+    settings_unlock();
+    settings_save_locked(&g_appSettings);
+    rebuild_settings_page(false);
+}
+
+static void imp_on_trigger_preset(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    int idx = (int)(imsg0(sender, "tag") - TAG_TR_PRESET_BASE);
+    int sel = (int)imsg0(sender, "indexOfSelectedItem");
+    if (idx < 0 || idx >= g_uiTriggerCount || !g_uiTriggers) return;
+    settings_lock();
+    int tIdx = find_trigger_idx_locked(g_uiTriggers[idx].id);
+    if (tIdx >= 0 && sel >= 0 && sel < g_appSettings.app_preset_count) {
+        copy_str(g_appSettings.triggers[tIdx].preset_id, 64, g_appSettings.app_presets[sel].id);
+    }
+    settings_unlock();
+    settings_save_locked(&g_appSettings);
+}
+
+static void imp_on_trigger_type(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    int idx = (int)(imsg0(sender, "tag") - TAG_TR_TYPE_BASE);
+    int sel = (int)imsg0(sender, "indexOfSelectedItem");
+    if (idx < 0 || idx >= g_uiTriggerCount || !g_uiTriggers) return;
+    settings_lock();
+    int tIdx = find_trigger_idx_locked(g_uiTriggers[idx].id);
+    if (tIdx >= 0) g_appSettings.triggers[tIdx].type = (sel == 1) ? 1 : 0;
+    settings_unlock();
+    settings_save_locked(&g_appSettings);
+    schedule_rearm_timer();
+    rebuild_settings_page(false);
+}
+
+static void imp_on_trigger_browse(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    int idx = (int)(imsg0(sender, "tag") - TAG_TR_BROWSE_BASE);
+    if (idx < 0 || idx >= g_uiTriggerCount || !g_uiTriggers) return;
+    id panel = msg0(C("NSOpenPanel"), "openPanel");
+    vmsg1_bool(panel, "setCanChooseFiles:", YES);
+    vmsg1_bool(panel, "setCanChooseDirectories:", NO);
+    vmsg1_bool(panel, "setAllowsMultipleSelection:", NO);
+    vmsg1_id(panel, "setDirectoryURL:", msg1_id(C("NSURL"), "fileURLWithPath:", ns_str("/Applications")));
+    if (imsg0(panel, "runModal") == AK_ModalOK) {
+        id urls = msg0(panel, "URLs");
+        id url = (umsg0(urls, "count") > 0) ? ((id (*)(id, SEL, unsigned long))(void *)objc_msgSend)(urls, S("objectAtIndex:"), 0) : nil;
+        const char *path = ns_utf8(msg0(url, "path"));
+        if (path && *path) {
+            id bnd = msg1_id(C("NSBundle"), "bundleWithPath:", ns_str(path));
+            const char *bid = bnd ? ns_utf8(msg0(bnd, "bundleIdentifier")) : "";
+            const char *bname = ns_utf8(msg0(msg0(url, "lastPathComponent"), "stringByDeletingPathExtension"));
+            if (bid && *bid) {
+                settings_lock();
+                int tIdx = find_trigger_idx_locked(g_uiTriggers[idx].id);
+                if (tIdx >= 0) {
+                    copy_str(g_appSettings.triggers[tIdx].bundle_id, 128, bid);
+                    copy_str(g_appSettings.triggers[tIdx].app_name, 128, (bname && *bname) ? bname : bid);
+                }
+                settings_unlock();
+                settings_save_locked(&g_appSettings);
+                rebuild_settings_page(false);
+            }
+        }
+    }
+}
+
+static void imp_on_trigger_running(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    int idx = (int)(imsg0(sender, "tag") - TAG_TR_RUNNING_BASE);
+    int sel = (int)imsg0(sender, "indexOfSelectedItem") - 1;
+    if (idx < 0 || idx >= g_uiTriggerCount || !g_uiTriggers) return;
+    if (sel >= 0 && sel < g_uiTriggers[idx].run_count) {
+        settings_lock();
+        int tIdx = find_trigger_idx_locked(g_uiTriggers[idx].id);
+        if (tIdx >= 0) {
+            copy_str(g_appSettings.triggers[tIdx].bundle_id, 128, g_uiTriggers[idx].run_bundles[sel]);
+            copy_str(g_appSettings.triggers[tIdx].app_name, 128, g_uiTriggers[idx].run_names[sel]);
+        }
+        settings_unlock();
+        settings_save_locked(&g_appSettings);
+        rebuild_settings_page(false);
+    }
+}
+
+static void imp_on_trigger_enable(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    int idx = (int)(imsg0(sender, "tag") - TAG_TR_ENABLE_BASE);
+    if (idx < 0 || idx >= g_uiTriggerCount || !g_uiTriggers) return;
+    bool on = (imsg0(sender, "state") == AK_StateOn);
+    settings_lock();
+    int tIdx = find_trigger_idx_locked(g_uiTriggers[idx].id);
+    if (tIdx >= 0) g_appSettings.triggers[tIdx].enabled = on;
+    settings_unlock();
+    settings_save_locked(&g_appSettings);
+    schedule_rearm_timer();
+}
+
+static void imp_on_trigger_delete(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    int idx = (int)(imsg0(sender, "tag") - TAG_TR_DEL_BASE);
+    if (idx < 0 || idx >= g_uiTriggerCount || !g_uiTriggers) return;
+    settings_lock();
+    int tIdx = find_trigger_idx_locked(g_uiTriggers[idx].id);
+    if (tIdx >= 0) {
+        memmove(&g_appSettings.triggers[tIdx], &g_appSettings.triggers[tIdx + 1],
+                sizeof(PresetTrigger) * (size_t)(g_appSettings.trigger_count - tIdx - 1));
+        g_appSettings.trigger_count--;
     }
     settings_unlock();
     settings_save_locked(&g_appSettings);
@@ -6407,15 +7331,20 @@ static void imp_on_refresh(id self, SEL _cmd, id sender) {
     brightness_request_refresh();
 }
 
+static void open_settings_async_cb(void *ctx) {
+    (void)ctx;
+    settings_ui_show();
+}
+
 static void imp_on_open_settings(id self, SEL _cmd, id sender) {
     (void)self; (void)_cmd; (void)sender;
-    settings_ui_show();
+    dispatch_async_f(dispatch_get_main_queue(), NULL, open_settings_async_cb);
 }
 
 static void imp_on_tab_changed(id self, SEL _cmd, id sender) {
     (void)self; (void)_cmd;
     long seg = imsg0(sender, "selectedSegment");
-    if (seg >= 0 && seg <= 3 && seg != g_activeTab) {
+    if (seg >= 0 && seg <= 4 && seg != g_activeTab) {
         g_activeTab = (int)seg;
         rebuild_settings_page(true);
     }
@@ -6441,7 +7370,7 @@ static void imp_on_add_hotkey(id self, SEL _cmd, id sender) {
         r->feature = DDC_FEATURE_BRIGHTNESS;
         r->action = SHORTCUT_INCREASE;
         r->value = 10;
-        copy_str(r->unit, sizeof(r->unit), g_appSettings.use_points_for_brightness ? "pts" : "%");
+        copy_str(r->unit, sizeof(r->unit), "%");
         r->enabled = true;
     }
     settings_unlock();
@@ -6819,6 +7748,66 @@ static void imp_text_did_end(id self, SEL _cmd, id note) {
             vmsg1_id(tf, "setStringValue:", ns_str(buf));
             settings_save_locked(&g_appSettings);
         }
+    } else if (tag >= TAG_CG_NAME_BASE && tag < TAG_CG_NAME_BASE + MAX_CUSTOM_GAMMA_FILTERS) {
+        int idx = (int)(tag - TAG_CG_NAME_BASE);
+        if (idx >= 0 && idx < g_uiCustomGammaCount) {
+            const char *txt = ns_utf8(msg0(tf, "stringValue"));
+            settings_lock();
+            int cIdx = find_cg_idx_locked(g_uiCustomGammaIds[idx]);
+            if (cIdx >= 0 && txt && *txt) copy_str(g_appSettings.custom_gammas[cIdx].name, 48, txt);
+            settings_unlock();
+            settings_save_locked(&g_appSettings);
+        }
+    } else if (tag >= TAG_CG_R_BASE && tag < TAG_CG_GAMMA_BASE + MAX_CUSTOM_GAMMA_FILTERS) {
+        int base = (tag >= TAG_CG_GAMMA_BASE) ? TAG_CG_GAMMA_BASE :
+                   (tag >= TAG_CG_B_BASE) ? TAG_CG_B_BASE :
+                   (tag >= TAG_CG_G_BASE) ? TAG_CG_G_BASE : TAG_CG_R_BASE;
+        int idx = (int)(tag - base);
+        if (idx >= 0 && idx < g_uiCustomGammaCount) {
+            int v = (int)imsg0(tf, "integerValue");
+            if (base == TAG_CG_GAMMA_BASE) { if (v < 50) v = 50; if (v > 300) v = 300; }
+            else { if (v < 0) v = 0; if (v > 100) v = 100; }
+            settings_lock();
+            int cIdx = find_cg_idx_locked(g_uiCustomGammaIds[idx]);
+            if (cIdx >= 0) {
+                CustomGammaFilter *f = &g_appSettings.custom_gammas[cIdx];
+                if (base == TAG_CG_R_BASE) f->red_pct = v;
+                else if (base == TAG_CG_G_BASE) f->green_pct = v;
+                else if (base == TAG_CG_B_BASE) f->blue_pct = v;
+                else f->gamma_x100 = v;
+            }
+            settings_unlock();
+            char buf[16]; snprintf(buf, sizeof(buf), "%d", v);
+            vmsg1_id(tf, "setStringValue:", ns_str(buf));
+            settings_save_locked(&g_appSettings);
+            gamma_reapply_all_monitors();
+        }
+    } else if (tag >= TAG_PR_NAME_BASE && tag < TAG_PR_NAME_BASE + MAX_APP_PRESETS) {
+        int idx = (int)(tag - TAG_PR_NAME_BASE);
+        if (idx >= 0 && idx < g_uiPresetCount && g_uiPresets) {
+            const char *txt = ns_utf8(msg0(tf, "stringValue"));
+            settings_lock();
+            int pIdx = find_preset_idx_locked(g_uiPresets[idx].id);
+            if (pIdx >= 0 && txt) copy_str(g_appSettings.app_presets[pIdx].app_name, 128, txt);
+            settings_unlock();
+            settings_save_locked(&g_appSettings);
+        }
+    } else if (tag >= TAG_TR_TIME_BASE && tag < TAG_TR_TIME_BASE + MAX_PRESET_TRIGGERS) {
+        int idx = (int)(tag - TAG_TR_TIME_BASE);
+        if (idx >= 0 && idx < g_uiTriggerCount && g_uiTriggers) {
+            const char *txt = ns_utf8(msg0(tf, "stringValue"));
+            int hr = 0, mn = 0;
+            if (txt && sscanf(txt, "%d:%d", &hr, &mn) == 2 && hr >= 0 && hr <= 23 && mn >= 0 && mn <= 59) {
+                settings_lock();
+                int tIdx = find_trigger_idx_locked(g_uiTriggers[idx].id);
+                if (tIdx >= 0) { g_appSettings.triggers[tIdx].hour = hr; g_appSettings.triggers[tIdx].minute = mn; }
+                settings_unlock();
+                char buf[16]; snprintf(buf, sizeof(buf), "%02d:%02d", hr, mn);
+                vmsg1_id(tf, "setStringValue:", ns_str(buf));
+                settings_save_locked(&g_appSettings);
+                schedule_rearm_timer();
+            }
+        }
     }
 
     if (g_pendingUiRebuild && !ui_is_editing_or_recording()) {
@@ -6836,31 +7825,6 @@ static void imp_on_login_chk(id self, SEL _cmd, id sender) {
     g_appSettings.start_on_login = chk;
     settings_unlock();
     settings_save_locked(&g_appSettings);
-}
-
-static void imp_on_unit_changed(id self, SEL _cmd, id sender) {
-    (void)self; (void)_cmd;
-    bool pts = (imsg0(sender, "indexOfSelectedItem") == 1);
-    settings_lock();
-    g_appSettings.use_points_for_brightness = pts;
-    settings_unlock();
-    settings_save_locked(&g_appSettings);
-
-    if (g_briUnitPop && g_briUnitPop != sender) {
-        vmsg1_int(g_briUnitPop, "selectItemAtIndex:", pts ? 1 : 0);
-    }
-    if (g_genUnitPop && g_genUnitPop != sender) {
-        vmsg1_int(g_genUnitPop, "selectItemAtIndex:", pts ? 1 : 0);
-    }
-    for (int i = 0; i < g_uiMonCount && g_uiMonRows; i++) {
-        if (g_uiMonRows[i].is_connected && g_uiMonRows[i].slider && g_uiMonRows[i].valLabel) {
-            int val = (int)imsg0(g_uiMonRows[i].slider, "integerValue");
-            char vbuf[24];
-            snprintf(vbuf, sizeof(vbuf), pts ? "%d pts" : "%d%%", val);
-            vmsg1_id(g_uiMonRows[i].valLabel, "setStringValue:", ns_str(vbuf));
-        }
-    }
-    update_tray_pill_icon(true);
 }
 
 static void imp_on_ddc_wait_stepper(id self, SEL _cmd, id sender) {
@@ -7003,6 +7967,8 @@ static void imp_window_will_close(id self, SEL _cmd, id note) {
     free(g_uiCards);   g_uiCards = NULL;
     free(g_uiPresets); g_uiPresets = NULL;
     free(g_uiScheds);  g_uiScheds = NULL;
+    free(g_uiMenuSliders); g_uiMenuSliders = NULL;
+    free(g_uiTriggers);    g_uiTriggers = NULL;
 
     if (g_settingsWnd) {
         vmsg1_id(g_settingsWnd, "setDelegate:", nil);
@@ -7103,12 +8069,9 @@ static void settings_ui_show(void) {
     }
 
     if (g_settingsWnd) {
+        vmsg0(g_settingsWnd, "orderFrontRegardless");
         vmsg1_id(g_settingsWnd, "makeKeyAndOrderFront:", nil);
-        if (bmsg1_id(app, "respondsToSelector:", (id)S("activate"))) {
-            vmsg0(app, "activate");
-        } else {
-            vmsg1_bool(app, "activateIgnoringOtherApps:", YES);
-        }
+        vmsg1_bool(app, "activateIgnoringOtherApps:", YES);
         return;
     }
 
@@ -7116,6 +8079,8 @@ static void settings_ui_show(void) {
     g_uiCards = (UiRuleCard *)calloc(MAX_SHORTCUT_RULES, sizeof(UiRuleCard));
     g_uiPresets = (UiPresetCard *)calloc(MAX_APP_PRESETS, sizeof(UiPresetCard));
     g_uiScheds = (UiSchedCard *)calloc(MAX_SCHEDULE_RULES, sizeof(UiSchedCard));
+    g_uiMenuSliders = (UiSchedCard *)calloc(MAX_MENU_SLIDER_RULES, sizeof(UiSchedCard));
+    g_uiTriggers = (UiTriggerRow *)calloc(MAX_PRESET_TRIGGERS, sizeof(UiTriggerRow));
 
     Class wndCls = objc_getClass("M1DdcSettingsWindow");
     unsigned long mask = AK_WinTitled | AK_WinClosable | AK_WinMiniaturizable | AK_WinResizable;
@@ -7137,12 +8102,13 @@ static void settings_ui_show(void) {
     vmsg1_uint(topBar, "setAutoresizingMask:", AK_ViewWidthSizable | AK_ViewMinYMargin);
 
     g_tabSegCtrl = msg1_rect(msg0(C("NSSegmentedControl"), "alloc"), "initWithFrame:",
-                             CGRectMake((cb.size.width - 560.0) * 0.5, 11.0, 560.0, 26.0));
-    vmsg1_int(g_tabSegCtrl, "setSegmentCount:", 4);
-    ((void (*)(id, SEL, id, long))(void *)objc_msgSend)(g_tabSegCtrl, S("setLabel:forSegment:"), ns_str("Displays & Hotkeys"), 0L);
-    ((void (*)(id, SEL, id, long))(void *)objc_msgSend)(g_tabSegCtrl, S("setLabel:forSegment:"), ns_str("Sliders & Filters"), 1L);
-    ((void (*)(id, SEL, id, long))(void *)objc_msgSend)(g_tabSegCtrl, S("setLabel:forSegment:"), ns_str("Presets & Schedules"), 2L);
-    ((void (*)(id, SEL, id, long))(void *)objc_msgSend)(g_tabSegCtrl, S("setLabel:forSegment:"), ns_str("General & Backup"), 3L);
+                             CGRectMake((cb.size.width - 660.0) * 0.5, 11.0, 660.0, 26.0));
+    vmsg1_int(g_tabSegCtrl, "setSegmentCount:", 5);
+    ((void (*)(id, SEL, id, long))(void *)objc_msgSend)(g_tabSegCtrl, S("setLabel:forSegment:"), ns_str("General"), 0L);
+    ((void (*)(id, SEL, id, long))(void *)objc_msgSend)(g_tabSegCtrl, S("setLabel:forSegment:"), ns_str("Displays & Hotkeys"), 1L);
+    ((void (*)(id, SEL, id, long))(void *)objc_msgSend)(g_tabSegCtrl, S("setLabel:forSegment:"), ns_str("Sliders & Filters"), 2L);
+    ((void (*)(id, SEL, id, long))(void *)objc_msgSend)(g_tabSegCtrl, S("setLabel:forSegment:"), ns_str("Presets & Triggers"), 3L);
+    ((void (*)(id, SEL, id, long))(void *)objc_msgSend)(g_tabSegCtrl, S("setLabel:forSegment:"), ns_str("Export"), 4L);
     vmsg1_int(g_tabSegCtrl, "setSelectedSegment:", g_activeTab);
     vmsg1_id(g_tabSegCtrl, "setTarget:", g_uiTarget);
     vmsg1_sel(g_tabSegCtrl, "setAction:", S("onTabChanged:"));
@@ -7177,12 +8143,9 @@ static void settings_ui_show(void) {
 
     rebuild_settings_page(true);
 
+    vmsg0(g_settingsWnd, "orderFrontRegardless");
     vmsg1_id(g_settingsWnd, "makeKeyAndOrderFront:", nil);
-    if (bmsg1_id(app, "respondsToSelector:", (id)S("activate"))) {
-        vmsg0(app, "activate");
-    } else {
-        vmsg1_bool(app, "activateIgnoringOtherApps:", YES);
-    }
+    vmsg1_bool(app, "activateIgnoringOtherApps:", YES);
 }
 
 static CGColorSpaceRef g_pillCs = NULL;
@@ -7441,11 +8404,6 @@ static void update_tray_pill_icon(bool force_tooltip) {
     }
 
     if (imageChanged || force_tooltip) {
-        bool pts = false;
-        settings_lock();
-        pts = g_appSettings.use_points_for_brightness;
-        settings_unlock();
-
         if (connCount == 0) {
             vmsg1_id(btn, "setToolTip:", ns_str("m1ddc GUI — No displays detected"));
         } else {
@@ -7454,10 +8412,10 @@ static void update_tray_pill_icon(bool force_tooltip) {
             tip[0] = '\0';
             for (int i = 0; i < connCount && pos + 8 < sizeof(tip); i++) {
                 const KnownMonitorView *kv = &known[connIdx[i]];
-                int wrote = snprintf(tip + pos, sizeof(tip) - pos, "%s%s: %d%s",
+                int wrote = snprintf(tip + pos, sizeof(tip) - pos, "%s%s: %d",
                                      (i > 0) ? "\n" : "",
                                      kv->display_name[0] ? kv->display_name : "Display",
-                                     vals[i], pts ? " pts" : "%");
+                                     vals[i]);
                 if (wrote < 0) break;
                 if ((size_t)wrote >= sizeof(tip) - pos) {
                     pos = sizeof(tip) - 1;
@@ -7541,6 +8499,18 @@ static void register_objc_classes(void) {
     class_addMethod(delCls, S("onMonitorSliderChanged:"), (IMP)imp_on_mon_slider, "v@:@");
     class_addMethod(delCls, S("onRefreshClicked:"), (IMP)imp_on_refresh, "v@:@");
     class_addMethod(delCls, S("onOpenSettingsClicked:"), (IMP)imp_on_open_settings, "v@:@");
+    class_addMethod(delCls, S("onStatusItemClicked:"), (IMP)imp_on_status_item_clicked, "v@:@");
+    class_addMethod(delCls, S("onClickActionChanged:"), (IMP)imp_on_click_action_changed, "v@:@");
+    class_addMethod(delCls, S("onClickGammaChanged:"), (IMP)imp_on_click_gamma_changed, "v@:@");
+    class_addMethod(delCls, S("onClickPresetChanged:"), (IMP)imp_on_click_preset_changed, "v@:@");
+    class_addMethod(delCls, S("onDefaultBriSlidersChanged:"), (IMP)imp_on_default_bri_sliders, "v@:@");
+    class_addMethod(delCls, S("onAddMenuSliderClicked:"), (IMP)imp_on_add_menu_slider, "v@:@");
+    class_addMethod(delCls, S("onMenuSliderTargetChanged:"), (IMP)imp_on_msl_target, "v@:@");
+    class_addMethod(delCls, S("onMenuSliderFeatureChanged:"), (IMP)imp_on_msl_feature, "v@:@");
+    class_addMethod(delCls, S("onDeleteMenuSlider:"), (IMP)imp_on_msl_delete, "v@:@");
+    class_addMethod(delCls, S("onAddCustomGammaClicked:"), (IMP)imp_on_add_custom_gamma, "v@:@");
+    class_addMethod(delCls, S("onCustomGammaInvert:"), (IMP)imp_on_cg_invert, "v@:@");
+    class_addMethod(delCls, S("onDeleteCustomGamma:"), (IMP)imp_on_cg_delete, "v@:@");
     class_addMethod(delCls, S("onTabChanged:"), (IMP)imp_on_tab_changed, "v@:@");
     class_addMethod(delCls, S("onRemoveOfflineMonitor:"), (IMP)imp_on_remove_offline, "v@:@");
     class_addMethod(delCls, S("onAddHotkeyClicked:"), (IMP)imp_on_add_hotkey, "v@:@");
@@ -7558,7 +8528,6 @@ static void register_objc_classes(void) {
     class_addMethod(delCls, S("controlTextDidChange:"), (IMP)imp_text_did_change, "v@:@");
     class_addMethod(delCls, S("controlTextDidEndEditing:"), (IMP)imp_text_did_end, "v@:@");
     class_addMethod(delCls, S("onLoginChkChanged:"), (IMP)imp_on_login_chk, "v@:@");
-    class_addMethod(delCls, S("onUnitChanged:"), (IMP)imp_on_unit_changed, "v@:@");
     class_addMethod(delCls, S("onDdcWaitStepper:"), (IMP)imp_on_ddc_wait_stepper, "v@:@");
     class_addMethod(delCls, S("onExportClicked:"), (IMP)imp_on_export, "v@:@");
     class_addMethod(delCls, S("onImportClicked:"), (IMP)imp_on_import, "v@:@");
@@ -7570,7 +8539,6 @@ static void register_objc_classes(void) {
     class_addMethod(delCls, S("onAppActivated:"), (IMP)imp_on_app_activated, "v@:@");
     class_addMethod(delCls, S("onMenuFilterSelected:"), (IMP)imp_on_menu_filter_selected, "v@:@");
     class_addMethod(delCls, S("onMenuGrayscaleToggle:"), (IMP)imp_on_menu_grayscale_toggle, "v@:@");
-    class_addMethod(delCls, S("onSliderToggleChanged:"), (IMP)imp_on_slider_toggle, "v@:@");
     class_addMethod(delCls, S("onMonitorFilterChanged:"), (IMP)imp_on_mon_filter_changed, "v@:@");
     class_addMethod(delCls, S("onSysFilterOptInChanged:"), (IMP)imp_on_sys_filter_optin, "v@:@");
     class_addMethod(delCls, S("onAddPresetClicked:"), (IMP)imp_on_add_preset, "v@:@");
@@ -7585,6 +8553,14 @@ static void register_objc_classes(void) {
     class_addMethod(delCls, S("onSchedEnable:"), (IMP)imp_on_sched_enable, "v@:@");
     class_addMethod(delCls, S("onSchedTarget:"), (IMP)imp_on_sched_target, "v@:@");
     class_addMethod(delCls, S("onSchedGamma:"), (IMP)imp_on_sched_gamma, "v@:@");
+    class_addMethod(delCls, S("onSchedPreset:"), (IMP)imp_on_sched_preset, "v@:@");
+    class_addMethod(delCls, S("onAddTriggerClicked:"), (IMP)imp_on_add_trigger, "v@:@");
+    class_addMethod(delCls, S("onTriggerPreset:"), (IMP)imp_on_trigger_preset, "v@:@");
+    class_addMethod(delCls, S("onTriggerType:"), (IMP)imp_on_trigger_type, "v@:@");
+    class_addMethod(delCls, S("onTriggerBrowse:"), (IMP)imp_on_trigger_browse, "v@:@");
+    class_addMethod(delCls, S("onTriggerRunning:"), (IMP)imp_on_trigger_running, "v@:@");
+    class_addMethod(delCls, S("onTriggerEnable:"), (IMP)imp_on_trigger_enable, "v@:@");
+    class_addMethod(delCls, S("onTriggerDelete:"), (IMP)imp_on_trigger_delete, "v@:@");
     class_addMethod(delCls, S("onSchedDelete:"), (IMP)imp_on_sched_delete, "v@:@");
     class_addMethod(delCls, S("applicationWillTerminate:"), (IMP)imp_app_will_terminate, "v@:@");
     objc_registerClassPair(delCls);
@@ -7678,12 +8654,15 @@ int main(int argc, char **argv) {
     if (btn) {
         vmsg1_uint(btn, "setImagePosition:", (unsigned long)AK_ImageOnly);
         vmsg1_uint(btn, "setImageScaling:", (unsigned long)AK_ImageScaleNone);
+        vmsg1_id(btn, "setTarget:", g_uiTarget);
+        vmsg1_sel(btn, "setAction:", S("onStatusItemClicked:"));
+        /* NSEventMaskLeftMouseUp (1<<2) | NSEventMaskRightMouseUp (1<<4) = 0x14 */
+        vmsg1_uint(btn, "sendActionOn:", 0x14UL);
     }
     update_tray_pill_icon(true);
 
     g_statusMenu = msg0(msg0(C("NSMenu"), "alloc"), "init");
     vmsg1_id(g_statusMenu, "setDelegate:", g_uiTarget);
-    vmsg1_id(g_statusItem, "setMenu:", g_statusMenu);
 
     /* Hotplug & wake listeners */
     CGDisplayRegisterReconfigurationCallback(on_cg_display_reconfig, NULL);
@@ -7768,7 +8747,6 @@ static int test_json_and_unicode_escapes(void) {
     AppSettings s;
     ASSERT_TRUE(settings_parse_json(root, &s, true));
     json_free(root);
-    ASSERT_TRUE(s.use_points_for_brightness == true);
     ASSERT_TRUE(s.ddc_read_wait_ms == 80);
     ASSERT_TRUE(s.shortcut_count == 2);
     ASSERT_STR_EQ(s.shortcuts[0].accelerator, "Ctrl+Opt+Down");
@@ -7963,7 +8941,6 @@ static int test_import_export_validation(void) {
 
     AppSettings src;
     settings_get_default(&src);
-    src.use_points_for_brightness = true;
     src.ddc_read_wait_ms = 90;
     src.shortcut_count = 1;
     copy_str(src.shortcuts[0].id, 64, "i1");
